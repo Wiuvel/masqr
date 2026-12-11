@@ -1,10 +1,23 @@
 {
-    "rust-analyzer.cargo.target": "x86_64-pc-windows-msvc",
-    "rust-analyzer.check.overrideCommand": [
-        "cargo",
-        "check",
-        "--workspace",
-        "--message-format=json",
-        "--target=x86_64-pc-windows-msvc"
-    ]
+  "rust-analyzer.cargo.target": "x86_64-pc-windows-msvc",
+  "rust-analyzer.check.overrideCommand": [
+    "cargo",
+    "clippy",
+    "--workspace",
+    "--all-targets",
+    "--message-format=json",
+    "--target=x86_64-pc-windows-msvc"
+  ],
+  "rust-analyzer.inlayHints.chainingHints.enable": true,
+  "rust-analyzer.inlayHints.parameterHints.enable": true,
+  "[rust]": {
+    "editor.defaultFormatter": "rust-lang.rust-analyzer",
+    "editor.formatOnSave": true
+  },
+  "search.exclude": {
+    "**/target/**": true
+  },
+  "files.watcherExclude": {
+    "**/target/**": true
+  }
 }

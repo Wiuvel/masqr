@@ -30,6 +30,11 @@ use super::policy::{Kind, Resolver};
 /// machine asks again while this one is still waiting.
 pub const QUERY_TIMEOUT: Duration = Duration::from_secs(4);
 
+/// How long a plain UDP query waits before resending the datagram once inside [`QUERY_TIMEOUT`].
+/// A single lost UDP datagram on Wi-Fi or a busy home router then recovers in 1.5 s instead of
+/// failing after the full four-second timeout.
+const UDP_FIRST_TRY: Duration = Duration::from_millis(1500);
+
 /// The port every declared resolver is asked on. Not configurable, because a resolver on another
 /// port is a thing no application here has ever needed and every extra knob is a thing to get wrong.
 const DNS_PORT: u16 = 53;
@@ -136,9 +141,18 @@ impl Upstream {
         socket.send(query).await?;
 
         let mut buffer = vec![0u8; 1500];
-        let read = tokio::time::timeout(QUERY_TIMEOUT, socket.recv(&mut buffer))
-            .await
-            .map_err(|_| UpstreamError::Timeout)??;
+        let read = match tokio::time::timeout(UDP_FIRST_TRY, socket.recv(&mut buffer)).await {
+            Ok(received) => received?,
+            Err(_) => {
+                // Re-send once on the same connected socket in case the first UDP datagram was
+                // dropped in flight.
+                socket.send(query).await?;
+                let remaining = QUERY_TIMEOUT.saturating_sub(UDP_FIRST_TRY);
+                tokio::time::timeout(remaining, socket.recv(&mut buffer))
+                    .await
+                    .map_err(|_| UpstreamError::Timeout)??
+            }
+        };
         buffer.truncate(read);
 
         if is_truncated(&buffer)? {
@@ -527,5 +541,106 @@ mod tests {
         assert!(prepared.get("test").is_some());
         assert!(prepared.get("other").is_some());
         assert!(prepared.get("absent").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_plain_resolver_that_drops_the_first_udp_datagram_answers_on_retry() {
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = udp.local_addr().unwrap();
+        let expected = message(0x5678, false);
+
+        tokio::spawn(async move {
+            let mut buffer = [0u8; 1500];
+            // Drop the first datagram on the floor.
+            let _ = udp.recv_from(&mut buffer).await.unwrap();
+            // Answer the retry.
+            let (_, from) = udp.recv_from(&mut buffer).await.unwrap();
+            udp.send_to(&expected, from).await.unwrap();
+        });
+
+        let reply = Upstream::ask_plain(target, None, &message(0x5678, false))
+            .await
+            .unwrap();
+        assert_eq!(transaction_id(&reply).unwrap(), 0x5678);
+    }
+
+    /// RFC 1035 wireformat compliance: outgoing UDP queries MUST be transmitted with bit-for-bit
+    /// fidelity. In particular, Byte 3 of the header must not have reserved Z bits set (bits 4..=6).
+    #[tokio::test]
+    async fn rfc1035_queries_sent_to_upstream_preserve_exact_header_bytes() {
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = udp.local_addr().unwrap();
+
+        let mut query = message(0x9876, false);
+        query[2] = 0x01; // RD=1
+        query[3] = 0x00; // RA=0, Z=0, RCODE=0
+        let expected_query = query.clone();
+
+        tokio::spawn(async move {
+            let mut buffer = [0u8; 1500];
+            let (len, from) = udp.recv_from(&mut buffer).await.unwrap();
+            let received = &buffer[..len];
+            assert_eq!(
+                received,
+                expected_query.as_slice(),
+                "query must arrive bit-for-bit identical"
+            );
+            assert_eq!(received[3] & 0x70, 0, "RFC 1035 Z-bits MUST be zero");
+            udp.send_to(&message(0x9876, false), from).await.unwrap();
+        });
+
+        let reply = Upstream::ask_plain(target, None, &query).await.unwrap();
+        assert_eq!(transaction_id(&reply).unwrap(), 0x9876);
+    }
+
+    /// Strict Consumer CPE / Home Router Simulation:
+    /// Routers running dnsmasq or proprietary firmware drop any query containing non-zero Z-bits.
+    /// This test proves ask_plain sends pure queries that strict CPEs accept, rather than dropping.
+    #[tokio::test]
+    async fn strict_consumer_cpe_rejects_mutated_z_bits_and_accepts_pure_query() {
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = udp.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let mut buffer = [0u8; 1500];
+            loop {
+                let Ok((len, from)) = udp.recv_from(&mut buffer).await else {
+                    break;
+                };
+                let msg = &buffer[..len];
+                // Strict CPE check: if reserved Z bits are non-zero, drop packet silently
+                if msg.len() >= HEADER_LEN && (msg[3] & 0x70) != 0 {
+                    continue; // drop!
+                }
+                let reply = message(u16::from_be_bytes([msg[0], msg[1]]), false);
+                let _ = udp.send_to(&reply, from).await;
+            }
+        });
+
+        let mut pure_query = message(0x3344, false);
+        pure_query[3] = 0x00; // clean Z bits
+        let reply = Upstream::ask_plain(target, None, &pure_query)
+            .await
+            .unwrap();
+        assert_eq!(transaction_id(&reply).unwrap(), 0x3344);
+    }
+
+    /// When upstream resolver fails to respond to both initial and retry datagrams,
+    /// ask_plain must terminate with UpstreamError::Timeout within the bounded deadline.
+    #[tokio::test]
+    async fn a_plain_resolver_times_out_when_no_reply_arrives() {
+        tokio::time::pause();
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = udp.local_addr().unwrap();
+
+        let query = message(0x7777, false);
+        let ask_fut = Upstream::ask_plain(target, None, &query);
+        tokio::pin!(ask_fut);
+
+        // Advance mock time past QUERY_TIMEOUT
+        tokio::time::advance(QUERY_TIMEOUT + Duration::from_millis(100)).await;
+
+        let result = ask_fut.await;
+        assert!(matches!(result, Err(UpstreamError::Timeout)));
     }
 }

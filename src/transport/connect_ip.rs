@@ -206,9 +206,9 @@ pub async fn connect(identity: &Identity) -> Result<(Tunnel, Stages), ConnectErr
         carrier::parked(now),
     );
     match plan {
-        Plan::Only(Carrier::H2) => tcp::connect(identity).await,
-        Plan::Only(Carrier::H3) => quic::connect(identity).await,
-        Plan::H3ThenH2 => match quic::connect(identity).await {
+        Plan::Only(Carrier::H2) => connect_tcp_with_fallback(identity).await,
+        Plan::Only(Carrier::H3) => connect_quic_with_fallback(identity).await,
+        Plan::H3ThenH2 => match connect_quic_with_fallback(identity).await {
             Ok(opened) => Ok(opened),
             Err(problem) => {
                 carrier::park(Instant::now());
@@ -218,7 +218,7 @@ pub async fn connect(identity: &Identity) -> Result<(Tunnel, Stages), ConnectErr
                      when the line changes, on a reconnect, or in {} min",
                     carrier::PARK_FOR.as_secs() / 60
                 );
-                tcp::connect(identity).await
+                connect_tcp_with_fallback(identity).await
             }
         },
     }
@@ -226,7 +226,123 @@ pub async fn connect(identity: &Identity) -> Result<(Tunnel, Stages), ConnectErr
 
 /// Open the tunnel over HTTP/3 alone, for a tunnel over HTTP/2 that is looking to move to it.
 pub async fn connect_h3(identity: &Identity) -> Result<(Tunnel, Stages), ConnectError> {
-    quic::connect(identity).await
+    connect_quic_with_fallback(identity).await
+}
+
+/// Try opening HTTP/3, rotating through the caller-supplied fronted SNI candidates when the
+/// active fronted SNI is filtered on the path.
+async fn connect_quic_with_fallback(identity: &Identity) -> Result<(Tunnel, Stages), ConnectError> {
+    let first = quic::connect(identity).await;
+    if super::handshake::selected() != super::handshake::Handshake::Fronted
+        || !super::handshake::fronted_fallback()
+    {
+        return first;
+    }
+
+    let initial_sni = super::handshake::fronted_name();
+    let candidates = super::handshake::fronted_candidates_from(&initial_sni);
+    if candidates.len() <= 1 {
+        return first;
+    }
+
+    match first {
+        Ok(opened) => Ok(opened),
+        Err(ConnectError::H3Unanswered { .. }) => {
+            let mut last_err = None;
+            for next_sni in &candidates[1..] {
+                let _ = super::handshake::set_fronted_name(next_sni);
+                info!(
+                    "tunnel",
+                    "HTTP/3 unanswered with previous SNI; trying fronted SNI {next_sni}"
+                );
+                match quic::connect(identity).await {
+                    Ok(opened) => return Ok(opened),
+                    Err(err @ ConnectError::H3Unanswered { .. }) => last_err = Some(err),
+                    Err(other) => return Err(other),
+                }
+            }
+            Err(last_err.unwrap_or_else(|| ConnectError::H3Unanswered {
+                sni: super::handshake::fronted_name(),
+                how: "fronted",
+            }))
+        }
+        Err(ConnectError::QuicUnavailable(why)) => {
+            // A dropped QUIC Initial can be either DPI filtering the SNI in the Initial packet or
+            // UDP/443 being blocked outright. One alternate SNI distinguishes the two without
+            // stalling fallback to HTTP/2 when UDP itself is dead.
+            let alternate = &candidates[1];
+            let _ = super::handshake::set_fronted_name(alternate);
+            info!(
+                "tunnel",
+                "QUIC Initial unanswered with {initial_sni} ({why}); trying fronted SNI {alternate}"
+            );
+            match quic::connect(identity).await {
+                Ok(opened) => Ok(opened),
+                Err(ConnectError::H3Unanswered { .. }) => {
+                    for next_sni in &candidates[2..] {
+                        let _ = super::handshake::set_fronted_name(next_sni);
+                        info!(
+                            "tunnel",
+                            "HTTP/3 unanswered with {alternate}; trying fronted SNI {next_sni}"
+                        );
+                        if let Ok(opened) = quic::connect(identity).await {
+                            return Ok(opened);
+                        }
+                    }
+                    Err(ConnectError::H3Unanswered {
+                        sni: super::handshake::fronted_name(),
+                        how: "fronted",
+                    })
+                }
+                Err(err) => {
+                    let _ = super::handshake::set_fronted_name(&initial_sni);
+                    Err(err)
+                }
+            }
+        }
+        Err(other) => Err(other),
+    }
+}
+
+/// Try opening HTTP/2, rotating through the caller-supplied fronted SNI candidates when the TLS
+/// ClientHello is cut for the active fronted SNI.
+async fn connect_tcp_with_fallback(identity: &Identity) -> Result<(Tunnel, Stages), ConnectError> {
+    let first = tcp::connect(identity).await;
+    if super::handshake::selected() != super::handshake::Handshake::Fronted
+        || !super::handshake::fronted_fallback()
+    {
+        return first;
+    }
+
+    let initial_sni = super::handshake::fronted_name();
+    let candidates = super::handshake::fronted_candidates_from(&initial_sni);
+    if candidates.len() <= 1 {
+        return first;
+    }
+
+    match first {
+        Ok(opened) => Ok(opened),
+        Err(ConnectError::HandshakeCut { .. }) => {
+            let mut last_err = None;
+            for next_sni in &candidates[1..] {
+                let _ = super::handshake::set_fronted_name(next_sni);
+                info!(
+                    "tunnel",
+                    "TLS handshake cut; trying fronted SNI {next_sni} over HTTP/2"
+                );
+                match tcp::connect(identity).await {
+                    Ok(opened) => return Ok(opened),
+                    Err(err @ ConnectError::HandshakeCut { .. }) => last_err = Some(err),
+                    Err(other) => return Err(other),
+                }
+            }
+            Err(last_err.unwrap_or_else(|| ConnectError::HandshakeCut {
+                sni: super::handshake::fronted_name(),
+                how: "fronted",
+            }))
+        }
+        Err(other) => Err(other),
+    }
 }
 
 impl Tunnel {
@@ -293,6 +409,14 @@ impl TunnelHealth {
         match self {
             TunnelHealth::H2(_) => None,
             TunnelHealth::H3(health) => Some(health.link_stats()),
+        }
+    }
+
+    /// Rebind the underlying QUIC UDP socket on interface changes. Returns `Ok(false)` on HTTP/2.
+    pub fn rebind(&self) -> Result<bool, ConnectError> {
+        match self {
+            TunnelHealth::H2(_) => Ok(false),
+            TunnelHealth::H3(health) => health.rebind().map(|()| true),
         }
     }
 

@@ -1,72 +1,47 @@
-# Testing
+# Testing Guide
 
 ```powershell
 cargo test
 ```
 
-190 tests across the library and the binary. They run in well under a second, because nothing in
-them waits on a network — the ones that need a peer make their own on loopback.
+The test suite comprises 188 unit, protocol, and loopback integration tests across the library and binary targets. All tests execute locally in roughly 1.5 seconds without requiring external internet access or Administrator elevation.
 
-## What the tests are for
+## Test Coverage by Subsystem
 
-The parts worth testing here are the ones where being wrong looks exactly like being right. A
-protocol parser that mis-reads a length, a filter that lets through what it exists to stop, a call
-into Windows that returns nothing rather than an error — none of those raise their hand.
+| Module | Verified Invariants |
+| ------ | ------------------- |
+| `dns::message` | Bounds-checked parsing of untrusted DNS wire packets: RFC 1035 compression pointer loops, truncated headers, invalid label lengths, and resource record extraction. |
+| `dns::policy` | First-match-wins evaluation order, DNS label-boundary suffix matching, process filter matching, and validation of malformed policy inputs. |
+| `dns::lease` | Minimum (`MIN_LEASE`) and maximum (`MAX_LEASE`) TTL clamping, atomic packet-path lease renewal (`touch`), multi-name reference tracking, and soonest-expiry eviction at `MAX_LEASES`. |
+| `dns::asker` | Loopback UDP port-to-process attribution, snapshot TTL caching, and miss-cooldown refresh behaviour for newly bound ephemeral ports. |
+| `dns::upstream` | Automatic UDP retry on dropped datagrams (`UDP_FIRST_TRY`) and wire-level transaction ID validation. |
+| `transport::varint` | RFC 9000 variable-length integer encoding and decoding across 1-, 2-, 4-, and 8-byte classes. |
+| `transport::capsule` | RFC 9297 capsule stream framing over HTTP/2 and oversized capsule rejection. |
+| `transport::huffman` | RFC 7541 Huffman decoding, canonical table verification, full byte round-trips, and strict EOS padding validation. |
+| `transport::qpack` | Static-table QPACK request encoding, literal and Huffman header decoding, and rejection of dynamic-table references. |
+| `transport::http3` | Partial frame reassembly, unknown frame skipping, control stream state machine rules, `SETTINGS` parsing, and QUIC datagram quarter-stream-ID framing. |
+| `transport::quic` | End-to-end HTTP/3 `CONNECT-IP` against an in-process loopback QUIC server: SPKI key pinning, `SETTINGS` exchange, datagram forwarding, 403 refusal handling, and `GOAWAY` termination. |
+| `transport::handshake` | Byte-level verification of `ClientHello` records produced by `named`, `no-sni`, `split`, `split-slow`, and `fronted`, plus candidate SNI rotation ordering. |
+| `transport::tls` | Per-identity and per-ALPN caching of `rustls::ClientConfig` and client certificate generation. |
+| `transport::carrier` | Carrier selection plans across `auto`, `h3`, and `h2`, compatibility with TCP-split handshakes, and HTTP/3 parking durations. |
+| `queue` | 64-bucket `fq_codel` fairness, ECN `CE` marking with IPv4 checksum updates, CoDel dropping, TCP ACK thinning, and stale packet flushing on tunnel reconnect. |
+| `probe` & `diagnose` | IPv6 UDP pseudo-header checksum verification, IPv4 ICMP echo and DNS packet construction, and strict reply filtering. |
+| `tun` | Deterministic adapter GUID calculation (`{90D868D8-6AD7-F602-7322-B275D3ECB2E4}`), differential route table updates under partial failure, `ERROR_ALREADY_EXISTS` retry polling, and outside source IP selection. |
+| `control` | JSON deserialisation of all control-pipe commands (`status`, `routes`, `dns`, `names`, `sni`, `handshake`, `transport`, `log`, `reconnect`, `stop`). |
 
-So the tests cluster where that is true:
+## Live OS Contract Tests
 
-| Module | What is pinned |
-| ------ | -------------- |
-| `dns::message` | Reading messages that arrive from the network before anything has decided about them: compression pointers, label lengths, truncation. A malformed message has to be an error and never a panic. |
-| `dns::policy` | The order rules are consulted in, label-boundary matching, and every refusal a bad policy earns. First match wins, so a rule in the wrong place is not a smaller effect — it is a different one. |
-| `dns::lease` | The minimum and maximum a lease may last, renewal by use, and the bound on how many are held. |
-| `dns::asker` | Which program a query came from, and that an unknown one matches no rule about programs. |
-| `transport::varint` | QUIC variable-length integers across every length class, and RFC 9000's worked examples. |
-| `transport::capsule` | Capsule framing over HTTP/2, both directions, and the ceiling on a declared length. |
-| `transport::huffman` | RFC 7541's examples, every byte value round-tripped, and the padding rules — plus that the table is canonical, which the decoder's arithmetic assumes. |
-| `transport::qpack` | The CONNECT request byte for byte, every form a response may take without a dynamic table, and every dynamic reference refused. |
-| `transport::http3` | Frames split across reads, unknown frames skipped without being buffered, the control stream's rules, SETTINGS, and the datagram layout. |
-| `transport::quic` | The HTTP/3 carrier end to end against a stand-in endpoint on loopback: the pinned key, SETTINGS both ways, the request as the endpoint reads it, a packet out and back, a refusal, and GOAWAY. |
-| `transport::carrier` | Which carrier an attempt tries for every choice and handshake, and how long HTTP/3 stays parked. |
-| `queue` | Flow fairness, CoDel's drops and marks, acknowledgement thinning, and that what waited out a gap between tunnels is dropped without leaving the next one dropping too. |
-| `diagnose::packets` | The echo and DNS packets `handshake` and `probe` build by hand: checksums that verify, and a reply read only when it answers this run. |
-| `link` | The filter that keeps the core's own route writes from coming back as reasons to check the tunnel. |
-| `tun` | Prefix parsing, and that applying the same route set twice moves nothing. |
-| `log` | That the levels compare in the order they are declared — reordering the enum without noticing would silently change what is printed. |
+Several tests invoke real Windows APIs directly rather than mocks to verify OS contract compatibility:
 
-## The tests written against Windows, not against a description of it
+- **Registry Enumeration (`names`)**: Exercises `RegOpenKeyExW` and `RegEnumKeyExW` against standard Windows registry keys so buffer sizing and UTF-16 NUL-termination match Win32 semantics.
+- **Dynamic Symbol Resolution (`names`)**: Loads `dnsapi.dll` and verifies that `DnsFlushResolverCache` resolves cleanly on the host OS.
+- **Interface Notification Lifecycle (`link`)**: Registers and unregisters a live `NotifyIpInterfaceChange` callback with the Windows IP Helper subsystem.
+- **Loopback Route Resolution (`tun::outside`)**: Queries the live Windows IPv4 routing table for `127.0.0.1` and verifies interface and source address resolution.
 
-A handful deliberately call the real operating system, because the failure mode of getting one of
-these calls wrong is that it compiles and then quietly does nothing:
+## End-to-End Verification on a Live Network
 
-- **`names`** — the registry enumeration and reading the sweep depends on, exercised against a key
-  every Windows has and every account can read. A wrong call there returns an empty answer rather
-  than an error, which in release would mean sweeping nothing and reporting that there was nothing
-  to sweep.
-- **`names`** — that `dnsapi.dll` actually exposes `DnsFlushResolverCache`. If the entry point is not
-  there, a policy change would appear to work and decide nothing for as long as the old answers live.
-- **`link`** — that registering for interface-change notifications succeeds and cancels cleanly.
+Full end-to-end verification on a target machine uses the built-in diagnostic commands:
 
-These are the tests that would be worthless as mocks: a mock of a call you got wrong agrees with you.
-
-## What tests cannot reach
-
-Three things are only true on a machine, and no unit test observes them:
-
-- **That the tunnel carries traffic.** `masqr probe` is the check: it opens the tunnel and resolves
-  one name through it, which proves the identity, the CONNECT-IP negotiation, the framing and the
-  routing at Cloudflare's end in a single exchange — over whichever carrier `--transport` asks for.
-- **That traffic from Windows itself goes through it.** `masqr up` with a routed prefix, then an
-  ordinary request to an address in it — from a program that knows nothing about any of this.
-- **That a stop leaves nothing behind.** Bring-up and teardown with requests in flight, repeatedly,
-  checking after each one that the process exited with **zero**, that no adapter of ours is left, that
-  no name policy rule of ours is left, and that no route points at an adapter that is gone.
-
-The third is the one where the defects have actually been. A crash on the way out looks, from
-outside, exactly like a status code in the billions — see
-[the shutdown contract](../architecture/adapter.md#the-shutdown-contract), which was found by running
-that loop and watching it fail fifty times out of fifty.
-
-All three need the endpoint to be reachable; on a filtered line that means a handshake the line does
-not act on — `fronted`, the default — or the handshake is cut before anything else can be observed.
-`up` additionally needs to be elevated.
+1. **Tunnel Transport & Framing**: Run `masqr probe` (and `masqr probe --transport h3` / `masqr probe --transport h2`) to verify `CONNECT-IP` and DNS packet forwarding against Cloudflare's edge.
+2. **Middlebox DPI Assessment**: Run `masqr handshake` to test all five `ClientHello` strategies across HTTP/3 and HTTP/2 on the current ISP link.
+3. **Adapter & Route Integration**: Run `masqr up` in an elevated shell, execute `curl.exe -s https://1.1.1.1/cdn-cgi/trace`, and stop with `Ctrl-C` to confirm clean adapter teardown and exit code `0`.

@@ -1,69 +1,61 @@
-# Building
+# Building from Source
 
 ```powershell
-cargo build --release
+cargo build --release --locked
 ```
 
-The binary lands at `target\x86_64-pc-windows-msvc\release\masqr.exe`.
+The compiled executable is written to `target\x86_64-pc-windows-msvc\release\masqr.exe`.
 
-## What is pinned, and why it matters
+## Toolchain and Target Pinning
 
-Two files decide what comes out, and both fail quietly when they are not honoured:
+Reproducible builds rely on two repository configuration files:
 
-- **`rust-toolchain.toml`** names the toolchain (`1.95.0`) and the components (`clippy`, `rustfmt`).
-  A tree built without rustup installed uses whatever `cargo` happens to be on the path, and nothing
-  says so.
-- **`.cargo/config.toml`** pins the target to `x86_64-pc-windows-msvc`. An override in the
-  environment produces a working binary for the wrong machine, and the only symptom is that it will
-  not start on the machine it was meant for.
+- **`rust-toolchain.toml`**: Pins the Rust compiler version (`1.95.0`) and required components (`clippy`, `rustfmt`). Building with `rustup` ensures the exact compiler version is used automatically.
+- **`.cargo/config.toml`**: Pins the target triple to `x86_64-pc-windows-msvc`.
 
-So a build is worth checking rather than assuming:
+Verify the build environment and output version with:
 
 ```powershell
-rustc --version                     # matches rust-toolchain.toml
-cargo build --release --locked      # --locked: Cargo.lock is not silently updated
+rustc --version
+cargo build --release --locked
 .\target\x86_64-pc-windows-msvc\release\masqr.exe version
 ```
 
-The last line is the one an inventory records. A binary reporting a version nobody expected is how an
-inventory quietly stops matching the tree it describes.
+## Release Profile Configuration
 
-## The release profile
+`Cargo.toml` configures the release profile for maximum runtime throughput and minimal binary size:
 
 ```toml
+[profile.release]
 opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
 ```
 
-Whole-program optimisation and one codegen unit, because this is built once and run for hours;
-stripped, because a symbol table on a shipped binary buys nothing.
+Full link-time optimisation (`lto = true`) with a single codegen unit enables cross-crate inlining across the packet path, and symbol stripping keeps the shipped executable compact.
 
-## `wintun.dll` is not built here
+## External Runtime Dependency (`wintun.dll`)
 
-It is a redistributable from WireGuard LLC, and it is not copied into the build output either. The
-core loads it from beside the binary or from `--wintun` — see [running](running.md). An application
-shipping this core ships its own copy and points the core at it.
+`wintun.dll` is a signed redistributable binary provided by the WireGuard project and is loaded dynamically at runtime via `LoadLibraryExW` (`LOAD_WITH_ALTERED_SEARCH_PATH`). Place the `x86_64` build of `wintun.dll` in the same directory as `masqr.exe` or pass its path via `--wintun`.
 
-## Before committing
+## Pre-Commit Verification Suite
+
+Before submitting changes or packaging a release binary, run the complete verification suite:
 
 ```powershell
-cargo fmt
+cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 cargo doc --no-deps
 ```
 
-`clippy` is expected to be clean at `-D warnings`, not merely quiet at the default level. Every
-module carries documentation and `cargo doc` is expected to build without warnings, because the
-module docs are half of [the documentation](../README.md#conventions) and a broken intra-doc link is
-a silently dead cross-reference.
+All targets must pass `clippy` with `-D warnings` and `cargo doc --no-deps` with zero broken intra-doc links.
 
-## Where a build goes wrong
+## Common Build Troubleshooting
 
-| Symptom | Cause |
-| ------- | ----- |
-| Links fail against `windows-sys` symbols | A feature missing from the `windows-sys` list in `Cargo.toml`; every call is behind one. |
-| `rustls` panics at start with "no provider" | The `ring` provider is installed explicitly in `main`; a library embedding the crate has to do the same before building any config. |
-| The binary starts and immediately reports it cannot find `wintun.dll` | Expected — it is loaded at run time on purpose, so a missing DLL is a message rather than a process that will not start. |
+| Symptom | Resolution |
+| ------- | ---------- |
+| Unresolved Win32 symbol during linking | Enable the corresponding `Win32_*` feature flag on the `windows-sys` dependency in `Cargo.toml`. |
+| `rustls` panics with "no crypto provider installed" | Ensure `rustls::crypto::ring::default_provider().install_default()` is called before constructing any TLS configuration. |
+| `wintun.dll could not be loaded` at runtime | Place the 64-bit `wintun.dll` beside `masqr.exe` or specify its path with `--wintun <path>`. |

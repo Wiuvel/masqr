@@ -5,16 +5,19 @@
 //! masqr register           register a device, or report the one already registered
 //! masqr probe              open the tunnel and resolve a name through it
 //! masqr up                 bring the adapter up and carry packets until stopped
+//! masqr dns                answer DNS without bringing up the tunnel adapter
 //! masqr names              leave the machine resolving names as it did, and exit
 //! masqr handshake          try every ClientHello strategy against the endpoint and report
+//! masqr watchdog           exit DNS takeover cleanly when the parent PID exits
 //!
 //!   --identity   <path>    where the registered device is kept  (default: identity.json)
 //!   --wintun     <path>    which wintun.dll to load             (default: beside this binary)
 //!   --target     <prefix>  route this prefix into the tunnel; may be repeated
 //!   --dns-listen <addr>    answer DNS here, once a policy is installed over the pipe
+//!   --pid        <pid>     parent process PID watched by `masqr watchdog`
 //!   --log-level  <level>   error | warn | notice | info | debug   (default: info)
 //!   --handshake  <mode>    named | no-sni | split | split-slow | fronted (default: fronted)
-//!   --sni        <name>    the name `fronted` presents          (default: www.cloudflare.com)
+//!   --sni        <name>    the name(s) `fronted` presents (default: www.cloudflare.com)
 //!   --transport  <carrier> auto | h3 | h2                              (default: auto)
 //!   --mtu        <bytes>   the adapter's MTU, 1280..=9000              (default: 1280)
 //! ```
@@ -48,6 +51,8 @@ use masqr::warp::{Enrolment, Identity};
 async fn main() {
     explain_panics();
     // rustls has to be told which crypto backend to use before any config is built.
+    // Pinned to `ring` for cross-platform Android NDK / Windows builds without CMake/nasm.
+    #[allow(deprecated)]
     rustls::crypto::ring::default_provider()
         .install_default()
         .expect("no other provider is installed");
@@ -69,8 +74,8 @@ async fn main() {
     if let Some(handshake) = options.handshake {
         masqr::transport::handshake::select(handshake);
     }
-    if let Some(name) = &options.sni
-        && let Err(problem) = masqr::transport::handshake::set_fronted_name(name)
+    if !options.sni.is_empty()
+        && let Err(problem) = masqr::transport::handshake::set_fronted_candidates(&options.sni)
     {
         eprintln!("{problem}");
         std::process::exit(2);
@@ -87,6 +92,20 @@ async fn main() {
         return;
     }
 
+    // `watchdog --pid <pid>` must NEVER run the startup `names::release()` below while its parent
+    // is still running!
+    if command == "watchdog" {
+        let Some(pid) = options.pid.filter(|&p| p > 0) else {
+            eprintln!("watchdog requires a valid --pid <pid>");
+            std::process::exit(2);
+        };
+        let swept = masqr::names::watch_parent(pid);
+        if swept > 0 {
+            eprintln!("watchdog  cleaned {swept} orphaned NRPT rule(s) after pid {pid} exited");
+        }
+        return;
+    }
+
     println!("masqr     {} ({command})", env!("CARGO_PKG_VERSION"));
     // Before anything that needs a name resolved, and on every command rather than only the one
     // that answers names: a rule left behind by a core that was killed points this machine at a
@@ -100,6 +119,7 @@ async fn main() {
         "register" => cmd_register(&options.identity).await,
         "probe" => cmd_probe(&options.identity).await,
         "up" => cmd_up(&options).await,
+        "dns" => cmd_dns(&options).await,
         "handshake" => cmd_handshake(&options.identity, options.handshake).await,
         // The sweep above is this command. It runs before every command; this is the one with
         // nothing to do afterwards, so a supervisor can put the machine back without knowing
@@ -129,20 +149,23 @@ async fn main() {
 }
 
 const USAGE: &str = "\
-usage: masqr [version|register|probe|up|names|handshake] [options]
+usage: masqr [version|register|probe|up|dns|names|handshake|watchdog] [options]
   --identity   <path>   where the registered device is kept (default: identity.json)
   --wintun     <path>   which wintun.dll to load (default: beside this binary)
   --target     <prefix> route this prefix into the tunnel; may be repeated
   --dns-listen <addr>   answer DNS here, once a policy is installed over the pipe
+  --pid        <pid>    parent process id to watch (for `watchdog`)
   --log-level  <level>  error | warn | notice | info | debug (default: info)
   --handshake  <mode>   named | no-sni | split | split-slow | fronted (default: fronted)
-  --sni        <name>   the name `fronted` presents (default: www.cloudflare.com)
+  --sni        <name>   the name(s) `fronted` presents (default: www.cloudflare.com)
   --transport  <how>    auto | h3 | h2 (default: auto: HTTP/3, HTTP/2 when it does not open)
   --mtu        <bytes>  the adapter's MTU, 1280..=9000            (default: 1280)
 
 `handshake` opens the tunnel once per strategy and reports which of them the link let through. It
 answers one question: can this core carry its own handshake, or does a DPI bypass have to be
 running underneath it. Given `--handshake`, it tries that strategy alone.
+
+`dns` answers DNS according to the policy installed over the pipe, without opening an adapter or tunnel.
 
 `names` leaves the machine resolving names the way it did before this core ever ran, and exits. It
 is what anything supervising the core can call when the core itself did not get to.";
@@ -161,15 +184,16 @@ struct Options {
     /// and a core that took over the machine's DNS to run them would be changing the thing it is
     /// measuring.
     dns_listen: Option<std::net::SocketAddr>,
+    pid: Option<u32>,
     /// How much is said from the start. The control interface can change it later without a
     /// restart; this is only what the first lines are written at.
     log_level: Option<masqr::log::Level>,
     /// Which ClientHello the tunnel's own TLS session presents. Absent leaves the connection
     /// exactly as the core has always made it; see `transport::handshake`.
     handshake: Option<Handshake>,
-    /// The name `fronted` presents in place of its default, for measuring which other names a link
-    /// does not act on.
-    sni: Option<String>,
+    /// The name(s) `fronted` presents in place of its default, for measuring which other names a
+    /// link does not act on or falling back across a caller-supplied candidate list.
+    sni: Vec<String>,
     /// Which carrier the tunnel rides. Absent is `auto`: HTTP/3, and HTTP/2 when it does not open.
     transport: Option<Choice>,
     /// The adapter's MTU, for measuring whether a larger one is carried. Absent means [`TUN_MTU`].
@@ -191,9 +215,10 @@ impl Options {
             wintun: None,
             targets: Vec::new(),
             dns_listen: None,
+            pid: None,
             log_level: None,
             handshake: None,
-            sni: None,
+            sni: Vec::new(),
             transport: None,
             mtu: None,
         };
@@ -222,7 +247,7 @@ impl Options {
                             .ok_or_else(|| format!("`{written}` is not a handshake strategy"))?,
                     );
                 }
-                "--sni" => options.sni = Some(value()?),
+                "--sni" => options.sni.push(value()?),
                 "--transport" => {
                     let written = value()?;
                     options.transport = Some(
@@ -250,6 +275,13 @@ impl Options {
                             .map_err(|_| format!("`{written}` is not an address and port"))?,
                     );
                 }
+                "--pid" => {
+                    let written = value()?;
+                    let pid: u32 = written
+                        .parse()
+                        .map_err(|_| format!("`{written}` is not a valid process id"))?;
+                    options.pid = Some(pid);
+                }
                 flag if flag.starts_with('-') => return Err(format!("unknown option: {flag}")),
                 _ if command.is_none() => command = Some(argument),
                 _ => return Err(format!("unexpected argument: {argument}")),
@@ -266,7 +298,7 @@ impl Options {
         }
         // The name belongs to one strategy; beside another it would change nothing, and a run
         // that measured nothing should not read as one that measured something.
-        if options.sni.is_some()
+        if !options.sni.is_empty()
             && options
                 .handshake
                 .is_some_and(|handshake| handshake != Handshake::Fronted)
@@ -319,14 +351,22 @@ async fn cmd_probe(path: &std::path::Path) -> Result<(), Box<dyn std::error::Err
     diagnose::probe::run(&identity).await
 }
 
+fn format_endpoint_host(raw: &str) -> String {
+    if raw.parse::<std::net::SocketAddr>().is_ok() {
+        raw.to_string()
+    } else {
+        format!("{raw}:443")
+    }
+}
+
 fn describe(identity: &Identity) {
     println!("  device    {}", identity.device_id);
     println!("  inside v4 {}", identity.assigned_v4);
     println!("  inside v6 {}", identity.assigned_v6);
     println!(
-        "  endpoint  {}:443 (h3) · {}:443 (h2)",
-        identity.endpoint_h3_v4(),
-        identity.endpoint_h2_v4
+        "  endpoint  {} (h3) · {} (h2)",
+        format_endpoint_host(identity.endpoint_h3_v4()),
+        format_endpoint_host(&identity.endpoint_h2_v4)
     );
     println!("  transport {}", transport::carrier::selected().name());
     // Which ClientHello went out is the one thing about a session a journal could not say. It
@@ -383,7 +423,7 @@ async fn cmd_up(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     let wintun = Arc::new(Wintun::load(&wintun_path(options.wintun.as_deref())?)?);
     println!("wintun    loaded");
 
-    let enrolment = load_or_register(&options.identity).await?;
+    let enrolment = Arc::new(load_or_register(&options.identity).await?);
     let identity = enrolment.current();
     describe(&identity);
 
@@ -450,7 +490,11 @@ async fn cmd_up(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
         options.dns_listen,
     ));
 
-    let mut serving = tokio::spawn(control::serve(Arc::clone(&core), Arc::clone(&resolver)));
+    let mut serving = tokio::spawn(control::serve(
+        Arc::clone(&core),
+        Arc::clone(&resolver),
+        Some(Arc::clone(&enrolment)),
+    ));
     println!("control   {}", control::PIPE_NAME);
 
     let mut answering = match options.dns_listen {
@@ -560,6 +604,70 @@ async fn cmd_up(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     masqr::debug!("stop", "closing the adapter");
     Ok(())
     // Dropping the adapter here removes it from Windows, and its address and routes go with it.
+}
+
+struct NoTunnelSink;
+
+impl dns::server::RouteSink for NoTunnelSink {
+    fn routes_changed(&self) -> usize {
+        0
+    }
+    fn line_source(&self, _destination: IpAddr) -> Option<IpAddr> {
+        None
+    }
+}
+
+/// Run only the DNS policy resolver on the given listen address, without Wintun or a tunnel.
+///
+/// This is used for standalone DNS protection (Strict Mode anti-spoofing). It accepts policies over
+/// the named pipe and manages NRPT takeover, but carries no IP packets.
+async fn cmd_dns(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
+    let listen = options
+        .dns_listen
+        .unwrap_or_else(|| "127.0.0.1:53".parse().expect("valid address"));
+
+    let resolver = Arc::new(dns::server::Resolver::new(
+        Arc::new(masqr::dns::lease::Leases::new()),
+        Arc::new(NoTunnelSink),
+        Some(listen),
+    ));
+
+    let (stop_sender, mut stop_receiver) = tokio::sync::watch::channel(false);
+
+    let mut serving = tokio::spawn(control::serve_dns(Arc::clone(&resolver), stop_sender));
+    println!("control   {}", control::PIPE_NAME);
+
+    println!("dns       listening on {listen} (dns-only mode)");
+    let mut answering = tokio::spawn(dns::server::serve(Arc::clone(&resolver), listen));
+
+    let sweeping = Arc::clone(&resolver);
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(LEASE_SWEEP);
+        loop {
+            every.tick().await;
+            sweeping.expire();
+        }
+    });
+
+    let stopped = tokio::select! {
+        _ = stop_receiver.wait_for(|&s| s) => "asked through the control interface".to_string(),
+        _ = tokio::signal::ctrl_c() => "on Ctrl-C".to_string(),
+        joined = &mut serving => match joined {
+            Ok(Err(problem)) => format!("the control interface failed: {problem}"),
+            Err(problem) => format!("the control interface stopped: {problem}"),
+            Ok(Ok(_)) => unreachable!("the control interface serves until it is dropped"),
+        },
+        joined = &mut answering => match joined {
+            Ok(Err(problem)) => format!("the resolver failed: {problem}"),
+            Err(problem) => format!("the resolver stopped: {problem}"),
+            Ok(Ok(_)) => unreachable!("the resolver answers until it is dropped"),
+        },
+    };
+
+    println!();
+    masqr::names::release();
+    println!("stopping  {stopped}");
+    Ok(())
 }
 
 /// Make a panic say where and why, in the journal everything else is said in.
@@ -792,5 +900,24 @@ mod tests {
     fn a_repeated_target_is_one_route() {
         let asked = ["1.1.1.1".to_string(), "1.1.1.1/32".to_string()];
         assert_eq!(parse_targets(&asked).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn watchdog_command_parses_pid_and_rejects_invalid_pid() {
+        let (cmd, opts) = Options::parse(
+            ["watchdog", "--pid", "4242"]
+                .into_iter()
+                .map(str::to_string),
+        )
+        .unwrap();
+        assert_eq!(cmd, "watchdog");
+        assert_eq!(opts.pid, Some(4242));
+
+        let err = Options::parse(
+            ["watchdog", "--pid", "not-a-pid"]
+                .into_iter()
+                .map(str::to_string),
+        );
+        assert!(err.is_err());
     }
 }

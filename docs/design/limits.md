@@ -1,69 +1,36 @@
-# Limits
+# Design Scope and Architectural Boundaries
 
-What this core does not do. Each is a decision with a reason, not a gap waiting to be filled — and
-each is the direct consequence of a [decision](decisions.md) that buys something else.
+This document outlines the intentional boundaries of `masqr`. Each boundary is a direct consequence of the [route-based split-tunnel architecture](decisions.md) rather than an unimplemented feature.
 
-## Three things a general-purpose proxy can do
+## Consequences of Routing-Table Forwarding
 
-### Keep a program out of the tunnel
+Because `masqr` operates at Layer 3 using the Windows IP routing table rather than intercepting all traffic through a default route and terminating transport connections in user space, three capabilities of connection-terminating proxies are intentionally out of scope:
 
-A routing table decides by destination. Once an address is routed, it is routed for everything on the
-machine.
+### 1. Per-Process Exclusion from Already-Routed Addresses
 
-What *can* be said is the near mirror: a program's own questions are answered without routing the
-answers, so its traffic stays on the line. That covers the ordinary case — a program that reaches its
-own services by name — and does not cover the case where something else already routed the same
-address.
+The Windows routing table selects the outbound interface strictly by destination IP address. While `masqr` can selectively route domains resolved by a specific executable (and can answer another executable's DNS queries without installing routes), once an IP address is installed in the routing table, traffic to that IP from any process on the host will traverse the tunnel. Excluding a specific process from a routed IP would require intercepting its sockets and re-injecting its packets onto the physical interface.
 
-### Recover a name from a connection opened to a literal address
+### 2. SNI Inspection on Direct IP Literal Connections
 
-Names are known here from having been *answered*. A connection that never asked carries none, so
-there is nothing to match a rule against.
+`masqr` learns domain names by answering DNS queries for them. If an application connects directly to a hardcoded IP literal without performing a DNS lookup, no DNS query occurs, and `masqr` does not inspect or terminate the outbound TLS `ClientHello` to extract an SNI hostname. Such destinations are routed using static CIDR prefixes (`routes`).
 
-An engine that terminates connections can read the SNI out of a TLS handshake and recover the name
-that way. This one never sees the handshake — it moves IP packets.
+### 3. Port-Based Routing Rules
 
-### Decide by port
+Routing table entries match destination IP prefixes (`address/length`) and do not inspect Layer 4 TCP or UDP ports. Once an IP prefix is routed into the Wintun adapter, traffic to all ports on that destination IP enters the tunnel.
 
-Same reason as the first. The name half of such a rule is expressible and is used — a host answered
-by the machine's own resolver is never leased, so its address is not routed — but a server whose
-address falls inside a routed range is routed by that address, and a port cannot stop it.
+## Curated Prefix Sets vs. Unfiltered Cloud ASN Ranges
 
----
+Because every static prefix in `routes` installs a row in the Windows kernel forwarding table, passing thousands of unpruned cloud provider CIDRs directly into the routing table is neither necessary nor desirable. Large IP ranges should be pruned to the relevant service prefixes by the supervising application, while domain-based targets rely on `masqr`'s DNS lease mechanism to install narrow `/32` and `/128` host routes only for addresses actively resolved on the machine.
 
-All three want the same thing: **the default route in the adapter, a flow table, and terminated
-connections.** That is a different program, and it is the program this one exists not to be.
+## Single-Purpose Engine Scope
 
-## Ranges that have not been narrowed
+`masqr` is not a general-purpose multi-protocol proxy framework:
 
-Not a lack, but worth stating because it looks like one from outside.
+- **Single Protocol**: Implements Cloudflare WARP / MASQUE (`CONNECT-IP` over HTTP/3 and HTTP/2).
+- **Single Platform**: Purpose-built for Windows (`x86_64-pc-windows-msvc`), integrating directly with Wintun, Windows IP Helper, NRPT, and Win32 named pipes.
+- **Supervisor-Driven Configuration**: Controlled over an IPC pipe (`\\.\pipe\masqr`) with zero configuration file parsers or scripting engines.
 
-Large provider or CDN address sets are only usable here after being intersected with something that
-says which parts of them matter. A narrowed set is a handful of ranges; the set itself is thousands,
-and one cloud provider alone is over a thousand prefixes. The core routes by address and puts a row
-in the machine's routing table per prefix, so putting a whole set there is worse than leaving it out.
+## Inherent Protocol Trade-Offs
 
-Narrowing is the application's job, not the core's — the core takes prefixes and carries them. What
-the core does is not pretend: a set that reaches it as nothing is a set that carries nothing, and
-whoever drives it can say so rather than showing it as enabled.
-
-## Not a proxy platform
-
-No protocol zoo, no configuration compatibility with anything, no cross-platform ambitions.
-
-One protocol (MASQUE, over HTTP/3 on UDP/443 or HTTP/2 on TCP/443), one platform (Windows), one
-adapter (Wintun), and a routing policy shaped by what is actually asked for. It exists to be the tunnel one application
-needs, and to be small enough that its whole behaviour fits in one person's head.
-
-## Two costs that are accepted, not solved
-
-**TCP-over-TCP, where HTTP/3 does not open.** Over HTTP/2 the tunnel carries mostly TCP traffic
-inside TCP; on packet loss both stacks retransmit and throughput drops. HTTP/3 removes it, and the
-tunnel prefers HTTP/3 — but on a link that drops UDP to the endpoint, HTTP/2 is what carries, and
-there the cost is the price of a tunnel that connects.
-
-**The handshake is not a browser's.** WARP authenticates by a client certificate over the enrolled
-key, and browsers do not send client certificates. "Indistinguishable from a browser" is unreachable
-in principle here; only "less characteristic" is on the table. What *was* reachable is the name: the
-endpoint turns out not to route by it, so the tunnel presents one the link does not act on — see
-[`--handshake`](../reference/cli.md#--handshake-mode).
+- **TCP-over-TCP When Running on HTTP/2 Fallback**: On networks that block UDP/443 completely, `masqr` carries traffic over HTTP/2 (TCP). To mitigate TCP-over-TCP queuing delay, `masqr` runs an RTT-adaptive `fq_codel` packet queue with ECN marking and TCP ACK thinning in front of the tunnel and automatically promotes the session to HTTP/3 in the background if UDP connectivity becomes available.
+- **Mutual TLS Handshake Profile**: Cloudflare WARP authenticates the client via a TLS 1.3 client certificate during the handshake. Because standard web browsers rarely present client certificates, the handshake cannot be made byte-identical to a browser's post-ServerHello flight. Instead, `masqr` prevents middlebox classification on the cleartext `ClientHello` by presenting allowlisted SNI hostnames (`fronted` with automatic SNI rotation) or splitting TCP segments (`split` / `split-slow`).

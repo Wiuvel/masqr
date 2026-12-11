@@ -259,6 +259,12 @@ impl Resolver {
             info!("dns", "the machine's names arrive here");
             return failure_reply(query);
         }
+        // Windows `getaddrinfo` sends `A` and `AAAA` in parallel for the takeover check. Once the
+        // first query has fired the watch above, the companion query must also be answered locally
+        // rather than forwarded to the upstream resolver.
+        if is_probe_name(&asked.name) {
+            return failure_reply(query);
+        }
 
         let started = Instant::now();
         // Looked up before the policy is consulted, because a rule may be about the program as well
@@ -333,6 +339,15 @@ impl Resolver {
             }
         };
         self.stats.answered.fetch_add(1, Ordering::Relaxed);
+
+        if message::is_authenticated_data(&reply) {
+            debug!(
+                "dns",
+                "{} {} → {resolver} (rule {rule}) [DNSSEC verified]",
+                type_name(asked.qtype),
+                asked.name
+            );
+        }
 
         // Only an address answer to an address question becomes a route. Anything else is
         // forwarded and forgotten.
@@ -548,12 +563,28 @@ fn stop_reporting_unreachable(socket: &UdpSocket) {
     };
 }
 
+/// Whether a name belongs to the internal DNS-takeover verification namespace.
+fn is_probe_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "masqr-check.invalid" || lower.ends_with(".masqr-check.invalid")
+}
+
 /// A record type as a person reads it, for a log line that would otherwise say a number.
 fn type_name(qtype: u16) -> &'static str {
     match qtype {
         TYPE_A => "A",
+        2 => "NS",
+        5 => "CNAME",
+        6 => "SOA",
+        12 => "PTR",
+        15 => "MX",
+        16 => "TXT",
         TYPE_AAAA => "AAAA",
-        _ => "?",
+        33 => "SRV",
+        64 => "SVCB",
+        65 => "HTTPS",
+        255 => "ANY",
+        _ => "OTHER",
     }
 }
 
@@ -694,5 +725,13 @@ mod tests {
         for length in 0..HEADER_LEN {
             assert!(failure_reply(&vec![0u8; length]).is_none());
         }
+    }
+
+    #[test]
+    fn probe_names_are_recognised_for_local_interception() {
+        assert!(is_probe_name("d05c4121ea5cb5a9.masqr-check.invalid"));
+        assert!(is_probe_name("Abc.MASQR-CHECK.INVALID"));
+        assert!(!is_probe_name("example.com"));
+        assert!(!is_probe_name("masqr-check.invalid.example.com"));
     }
 }

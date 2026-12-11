@@ -76,6 +76,25 @@ impl Enrolment {
         Arc::clone(&self.read())
     }
 
+    /// Re-read the identity from disk without calling an upstream API.
+    ///
+    /// Returns the loaded identity alongside whether the inside tunnel addresses stayed the same
+    /// (so a live tunnel can reconnect in place rather than restarting the adapter).
+    pub fn reload_from_disk(&self) -> Result<(Arc<Identity>, bool), IdentityError> {
+        let Some(next) = Identity::load(&self.path)? else {
+            return Err(IdentityError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("identity file not found: {}", self.path.display()),
+            )));
+        };
+        let old = self.current();
+        let same_addresses =
+            old.assigned_v4 == next.assigned_v4 && old.assigned_v6 == next.assigned_v6;
+        let next = Arc::new(next);
+        *self.write() = Arc::clone(&next);
+        Ok((next, same_addresses))
+    }
+
     /// Register a new device because the endpoint refused the one held, and write it down.
     ///
     /// The new device is saved before it is adopted: a registration that succeeded and then failed
@@ -88,6 +107,21 @@ impl Enrolment {
         if let Some(last) = *self.locked_last()
             && now.duration_since(last) < MIN_INTERVAL
         {
+            return Ok(Err(Refused::TooSoon));
+        }
+
+        // For custom MASQUE (non-Cloudflare) identities managed externally, reload from disk
+        // rather than calling Cloudflare's anonymous registration endpoint.
+        let current = self.read().clone();
+        if matches!(current.license.as_str(), "masque" | "multi-plus")
+            || current.access_token.contains('.')
+        {
+            if let Some(reloaded) = Identity::load(&self.path)? {
+                let reloaded = Arc::new(reloaded);
+                *self.write() = Arc::clone(&reloaded);
+                *self.locked_last() = Some(now);
+                return Ok(Ok(reloaded));
+            }
             return Ok(Err(Refused::TooSoon));
         }
 
@@ -190,6 +224,45 @@ mod tests {
         // one only to write an assertion would put it on the shipping type.
         assert_eq!(answer.err(), Some(Refused::TooSoon));
         assert!(!path.exists(), "nothing was written");
+    }
+
+    #[test]
+    fn reload_from_disk_updates_identity_in_place_and_detects_address_change() {
+        let directory = std::env::temp_dir().join("masqr-enrolment-reload-test");
+        std::fs::create_dir_all(&directory).expect("a temporary directory");
+        let path = directory.join("identity.json");
+        let _ = std::fs::remove_file(&path);
+
+        let initial = sample();
+        initial.save(&path).expect("write initial identity");
+        let enrolment = Enrolment {
+            path: path.clone(),
+            current: RwLock::new(Arc::new(initial)),
+            last: Mutex::new(None),
+        };
+
+        let mut rotated = sample();
+        rotated.endpoint_v4 = "198.51.100.10:443".into();
+        rotated.license = "masque".into();
+        rotated.save(&path).expect("write rotated identity");
+
+        let (reloaded, same_addresses) = enrolment
+            .reload_from_disk()
+            .expect("reload should succeed with matching inside addresses");
+        assert!(same_addresses);
+        assert_eq!(reloaded.endpoint_v4, "198.51.100.10:443");
+        assert_eq!(enrolment.current().license, "masque");
+
+        let mut moved = rotated;
+        moved.assigned_v4 = "172.16.0.99".into();
+        moved.save(&path).expect("write moved identity");
+
+        let (reloaded_moved, same_addresses) = enrolment
+            .reload_from_disk()
+            .expect("reload should report address changes");
+        assert!(!same_addresses);
+        assert_eq!(reloaded_moved.assigned_v4, "172.16.0.99");
+        let _ = std::fs::remove_file(&path);
     }
 
     fn sample() -> Identity {

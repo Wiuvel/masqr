@@ -9,7 +9,7 @@
 //!   key the endpoint should present, and comparing that key is a stronger statement than a chain
 //!   to a public root — and the only check available for a certificate no authority signed.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use p256::pkcs8::{DecodePublicKey as _, EncodePublicKey as _};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -18,6 +18,20 @@ use rustls::{DigitallySignedStruct, Error as TlsError, SignatureScheme};
 use x509_cert::der::{Decode as _, Encode as _};
 
 use crate::warp::Identity;
+
+/// Maximum number of cached TLS configurations held in memory.
+const MAX_CACHED_CONFIGS: usize = 8;
+
+#[derive(PartialEq, Eq)]
+struct CacheKey {
+    private_key_sec1: String,
+    endpoint_public_key_pem: String,
+    alpn: Vec<u8>,
+}
+
+type ConfigCache = Mutex<Vec<(CacheKey, Arc<rustls::ClientConfig>)>>;
+
+static CONFIG_CACHE: OnceLock<ConfigCache> = OnceLock::new();
 
 #[derive(Debug, thiserror::Error)]
 /// Why the session that carries the tunnel could not be built from this identity.
@@ -32,15 +46,30 @@ pub enum TlsSetupError {
     Rustls(#[from] TlsError),
 }
 
-/// Build the client configuration for one MASQUE connection, offering exactly one protocol.
+/// Build or reuse the client configuration for a MASQUE connection, offering one protocol.
 ///
-/// One, because each carrier speaks one: `h2` over TCP, `h3` over QUIC. An endpoint that will not
-/// agree to it is not one the carrier can use, and failing in the handshake is better than
-/// discovering it later. The identity and the pin are the same over both.
+/// Each carrier speaks one protocol (`h2` over TCP, `h3` over QUIC). Caching the configuration per
+/// identity and ALPN avoids regenerating the P-256 client certificate on every reconnect or
+/// carrier probe and preserves the TLS 1.3 session resumption store across connections.
 pub fn client_config(
     identity: &Identity,
     alpn: &[u8],
 ) -> Result<Arc<rustls::ClientConfig>, TlsSetupError> {
+    let key = CacheKey {
+        private_key_sec1: identity.private_key_sec1.clone(),
+        endpoint_public_key_pem: identity.endpoint_public_key_pem.clone(),
+        alpn: alpn.to_vec(),
+    };
+    let cache = CONFIG_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    if let Some((_, found)) = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(k, _)| *k == key)
+    {
+        return Ok(Arc::clone(found));
+    }
+
     let (cert_der, key_der) = client_certificate(identity)?;
     let expected = expected_endpoint_spki(identity)?;
 
@@ -49,7 +78,19 @@ pub fn client_config(
         .with_custom_certificate_verifier(Arc::new(PinnedKeyVerifier { expected }))
         .with_client_auth_cert(vec![cert_der], key_der)?;
     config.alpn_protocols = vec![alpn.to_vec()];
-    Ok(Arc::new(config))
+    let built = Arc::new(config);
+
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, existing)) = guard.iter().find(|(k, _)| *k == key) {
+        return Ok(Arc::clone(existing));
+    }
+    if guard.len() >= MAX_CACHED_CONFIGS {
+        guard.remove(0);
+    }
+    guard.push((key, Arc::clone(&built)));
+    Ok(built)
 }
 
 /// A short-lived self-signed certificate carrying the enrolled key.
@@ -135,12 +176,9 @@ impl ServerCertVerifier for PinnedKeyVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
+        #[allow(deprecated)]
+        let algs = &rustls::crypto::ring::default_provider().signature_verification_algorithms;
+        rustls::crypto::verify_tls12_signature(message, cert, dss, algs)
     }
 
     fn verify_tls13_signature(
@@ -149,17 +187,54 @@ impl ServerCertVerifier for PinnedKeyVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
+        #[allow(deprecated)]
+        let algs = &rustls::crypto::ring::default_provider().signature_verification_algorithms;
+        rustls::crypto::verify_tls13_signature(message, cert, dss, algs)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        #[allow(deprecated)]
         rustls::crypto::ring::default_provider()
             .signature_verification_algorithms
             .supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::warp::keys::MasqueKeyPair;
+
+    fn sample_identity() -> Identity {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let keys = MasqueKeyPair::generate().expect("key pair");
+        let peer_key =
+            rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("peer key pair");
+        Identity {
+            device_id: "test-device".into(),
+            access_token: "test-token".into(),
+            license: String::new(),
+            private_key_sec1: keys.private_sec1_base64,
+            endpoint_public_key_pem: peer_key.public_key_pem(),
+            assigned_v4: "172.16.0.2".into(),
+            assigned_v6: "2606:4700::1".into(),
+            endpoint_h2_v4: "162.159.198.2".into(),
+            endpoint_v4: "162.159.198.1".into(),
+            endpoint_v6: String::new(),
+        }
+    }
+
+    #[test]
+    fn client_config_reuses_the_cached_instance_per_identity_and_alpn() {
+        let identity = sample_identity();
+        let h3_first = client_config(&identity, b"h3").expect("h3 config");
+        let h3_second = client_config(&identity, b"h3").expect("cached h3 config");
+        let h2_first = client_config(&identity, b"h2").expect("h2 config");
+
+        assert!(Arc::ptr_eq(&h3_first, &h3_second));
+        assert!(!Arc::ptr_eq(&h3_first, &h2_first));
+        assert_eq!(h3_first.alpn_protocols, vec![b"h3".to_vec()]);
+        assert_eq!(h2_first.alpn_protocols, vec![b"h2".to_vec()]);
     }
 }

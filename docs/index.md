@@ -1,48 +1,35 @@
-# Documentation
+# Documentation Index
 
-Notes on how the core is built and why. Start with the
-[architecture overview](architecture/overview.md) — everything else assumes it.
+Technical documentation for the `masqr` tunnel engine, covering system architecture, transport protocols, DNS-driven routing, operational guides, and wire specifications. Begin with the [Architecture Overview](architecture/overview.md) for a high-level model of the system.
 
-## Categories
+## Architecture
 
-### Architecture
+- [Overview](architecture/overview.md): Core architectural model, module responsibilities, concurrency layout, and startup/shutdown sequences.
+- [Tunnel Transport](architecture/tunnel.md): Device enrolment, mutual TLS authentication, `CONNECT-IP` over HTTP/3 and HTTP/2, carrier-aware SNI fallback, `fq_codel` packet queueing, and health supervision.
+- [Virtual Adapter](architecture/adapter.md): Wintun lifecycle, deterministic GUIDs, IP Helper route synchronisation, stale adapter reclamation, and the thread-safe shutdown sequence.
+- [DNS Forwarder](architecture/dns.md): Policy evaluation, process attribution, route leases, and plain UDP/TCP and DoH upstream clients.
+- [System Name Resolution](architecture/names.md): Windows Name Resolution Policy Table (NRPT) integration, end-to-end verification probes, and crash recovery.
 
-- [Overview](architecture/overview.md) — the one idea the design follows, the module map, the
-  threads, and what happens between start and stop.
-- [The tunnel](architecture/tunnel.md) — registering a device, the TLS session, `CONNECT-IP` over
-  HTTP/3 or HTTP/2 and how one is chosen, the framing of each, and the loop that keeps it alive.
-- [The adapter](architecture/adapter.md) — Wintun, the addresses on it, the routes into it,
-  ownership, and the shutdown order that is load-bearing.
-- [DNS](architecture/dns.md) — the forwarder, the policy that decides each query, leases, and how
-  the program that asked is known.
-- [The machine's names](architecture/names.md) — taking name resolution over, proving it happened,
-  and giving it back.
+## Reference
 
-### Reference
+- [Command Line Interface](reference/cli.md): Commands, flags, diagnostic workflows, and exit codes.
+- [Control Pipe Protocol](reference/control-pipe.md): Line-delimited JSON RPC specification over `\\.\pipe\masqr`, security descriptors, and request/response schemas.
+- [Identity Specification](reference/identity.md): Schema and lifecycle of `identity.json`.
+- [Structured Logging](reference/logging.md): Output format, severity levels, subsystem scopes, and queue/path telemetry fields.
 
-- [Command line](reference/cli.md) — the five commands and their options.
-- [Control pipe](reference/control-pipe.md) — every request and reply, with examples.
-- [Identity file](reference/identity.md) — the one thing this core persists.
-- [Logging](reference/logging.md) — the line format, the levels, and what is said at each.
+## Guides
 
-### Guides
+- [Building](guide/building.md): Toolchain requirements, release profile settings, and pre-commit verification checks.
+- [Running & Supervision](guide/running.md): Runtime prerequisites, system state modifications, and best practices for parent process supervisors.
+- [Testing](guide/testing.md): Unit, protocol, and OS integration test suites.
 
-- [Building](guide/building.md) — the toolchain and what it verifies.
-- [Running](guide/running.md) — what the core needs to start, and what it changes on the machine.
-- [Testing](guide/testing.md) — `cargo test` and what each module proves.
+## Design
 
-### Design
+- [Architectural Decisions](design/decisions.md): Key engineering trade-offs and the alternatives evaluated for each.
+- [Design Scope & Boundaries](design/limits.md): Intentional architectural boundaries of a routing-table split tunnel.
 
-- [Decisions](design/decisions.md) — the four that shape everything else, and the alternative each
-  one closed off.
-- [Limits](design/limits.md) — what this core does not do, and why each is a decision rather than a
-  gap.
+## Documentation Conventions
 
-## Conventions
-
-- **The source is the other half of this.** Every module starts with why it exists and what it
-  leaves out; `cargo doc --no-deps --open` renders it. These documents describe how the parts
-  fit together — they do not restate what a module already says about itself.
-- **Links to code** name a file, and a symbol where it helps (`src/dns/policy.rs`,
-  `Policy::decide`), never a line number — so they survive edits.
-- **Documents describe the code as it is**, not its history and not what is planned.
+- **Source and Rustdoc Integration**: Module-level docstrings (`cargo doc --no-deps --open`) document internal invariants near the code, while `docs/` explains cross-cutting interactions and wire contracts.
+- **Stable Code References**: References to implementation files name the module path and symbol (for example, `src/dns/policy.rs`, `Policy::decide`) rather than line numbers.
+- **Current-State Accuracy**: All documents describe the active implementation as shipped in the current release.

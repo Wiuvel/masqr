@@ -27,6 +27,7 @@ use crate::core::{Core, Phase};
 use crate::dns::policy::PolicyInput;
 use crate::dns::server::Resolver;
 use crate::tun::parse_prefix;
+use crate::warp::Enrolment;
 
 /// Where the application looks for the core.
 pub const PIPE_NAME: &str = r"\\.\pipe\masqr";
@@ -66,8 +67,24 @@ enum Request {
     /// Taking them over is proved rather than assumed, and a claim that could not be proved is
     /// undone before the reply is written — so `ok: false` means the machine is exactly as it was.
     Names { claim: bool },
-    /// Change the SNI name for the `fronted` strategy.
-    Sni { name: String },
+    /// Change the SNI name (and optional fallback candidates) for the `fronted` strategy.
+    Sni {
+        name: String,
+        #[serde(default)]
+        candidates: Option<Vec<String>>,
+        #[serde(default)]
+        strict: Option<bool>,
+    },
+    /// Change the ClientHello strategy on a live core. Takes effect on the next tunnel.
+    Handshake {
+        mode: String,
+        #[serde(default)]
+        sni: Option<String>,
+    },
+    /// Change the transport carrier choice (`auto`, `h3`, `h2`) on a live core.
+    Transport { mode: String },
+    /// Re-read the identity file from disk and reconnect if inside addresses match.
+    Reload,
     /// Throw away the tunnel that is up and open a fresh one. Routing does not move.
     Reconnect,
     /// Put the adapter away and exit.
@@ -75,7 +92,28 @@ enum Request {
 }
 
 /// Accept connections until the process ends.
-pub async fn serve(core: Arc<Core>, resolver: Arc<Resolver>) -> std::io::Result<Infallible> {
+pub async fn serve(
+    core: Arc<Core>,
+    resolver: Arc<Resolver>,
+    enrolment: Option<Arc<Enrolment>>,
+) -> std::io::Result<Infallible> {
+    serve_inner(Some(core), resolver, enrolment, None).await
+}
+
+/// Accept connections in DNS-only mode (without an adapter or Core) until stopped.
+pub async fn serve_dns(
+    resolver: Arc<Resolver>,
+    stop: tokio::sync::watch::Sender<bool>,
+) -> std::io::Result<Infallible> {
+    serve_inner(None, resolver, None, Some(stop)).await
+}
+
+async fn serve_inner(
+    core: Option<Arc<Core>>,
+    resolver: Arc<Resolver>,
+    enrolment: Option<Arc<Enrolment>>,
+    dns_stop: Option<tokio::sync::watch::Sender<bool>>,
+) -> std::io::Result<Infallible> {
     let access = Access::from_sddl(PIPE_ACCESS)?;
     // `first_pipe_instance` on the first one only: it is what makes a second core refuse to start
     // rather than quietly share the name with the one already running.
@@ -87,19 +125,30 @@ pub async fn serve(core: Arc<Core>, resolver: Arc<Resolver>) -> std::io::Result<
         // while another is being answered is never turned away.
         server = access.create(false)?;
 
-        let core = Arc::clone(&core);
+        let core = core.clone();
         let resolver = Arc::clone(&resolver);
+        let enrolment = enrolment.clone();
+        let dns_stop = dns_stop.clone();
         tokio::spawn(async move {
             // A caller that hangs up mid-sentence is ordinary, not an error worth reporting.
-            let _ = converse(connected, core, resolver).await;
+            let _ = converse(
+                connected,
+                core.as_deref(),
+                resolver,
+                enrolment.as_deref(),
+                dns_stop.as_ref(),
+            )
+            .await;
         });
     }
 }
 
 async fn converse(
     pipe: NamedPipeServer,
-    core: Arc<Core>,
+    core: Option<&Core>,
     resolver: Arc<Resolver>,
+    enrolment: Option<&Enrolment>,
+    dns_stop: Option<&tokio::sync::watch::Sender<bool>>,
 ) -> std::io::Result<()> {
     let (reading, mut writing) = tokio::io::split(pipe);
     let mut lines = BufReader::new(reading).lines();
@@ -109,7 +158,7 @@ async fn converse(
             continue;
         }
         let reply = match serde_json::from_str::<Request>(&line) {
-            Ok(request) => answer(request, &core, &resolver).await,
+            Ok(request) => answer(request, core, &resolver, enrolment, dns_stop).await,
             Err(problem) => refusal(&problem.to_string()),
         };
         writing.write_all(reply.as_bytes()).await?;
@@ -119,23 +168,37 @@ async fn converse(
     Ok(())
 }
 
-async fn answer(request: Request, core: &Core, resolver: &Resolver) -> String {
+async fn answer(
+    request: Request,
+    core: Option<&Core>,
+    resolver: &Resolver,
+    enrolment: Option<&Enrolment>,
+    dns_stop: Option<&tokio::sync::watch::Sender<bool>>,
+) -> String {
     match request {
         Request::Status => status(core, resolver),
-        Request::Routes { set, ipv6 } => match prefixes(&set) {
-            Err(problem) => refusal(&problem),
-            Ok(wanted) => {
-                core.set_wants_ipv6(ipv6);
-                match core.set_routes(&wanted) {
-                    Err(problem) => refusal(&problem.to_string()),
-                    Ok(change) => serde_json::json!({
-                        "ok": true,
-                        "added": written(change.added.iter().copied()),
-                        "removed": written(change.removed.iter().copied()),
-                    })
-                    .to_string(),
+        Request::Routes { set, ipv6 } => match core {
+            Some(core) => match prefixes(&set) {
+                Err(problem) => refusal(&problem),
+                Ok(wanted) => {
+                    core.set_wants_ipv6(ipv6);
+                    match core.set_routes(&wanted) {
+                        Err(problem) => refusal(&problem.to_string()),
+                        Ok(change) => serde_json::json!({
+                            "ok": true,
+                            "added": written(change.added.iter().copied()),
+                            "removed": written(change.removed.iter().copied()),
+                        })
+                        .to_string(),
+                    }
                 }
-            }
+            },
+            None => serde_json::json!({
+                "ok": true,
+                "added": Vec::<String>::new(),
+                "removed": Vec::<String>::new(),
+            })
+            .to_string(),
         },
         Request::Dns { policy } => match resolver.install(policy).await {
             Err(problem) => refusal(&problem.to_string()),
@@ -189,84 +252,215 @@ async fn answer(request: Request, core: &Core, resolver: &Resolver) -> String {
                 Err(problem) => refusal(&problem.to_string()),
             },
         },
-        Request::Sni { name } => match crate::transport::handshake::set_fronted_name(&name) {
-            Err(problem) => refusal(&problem),
-            Ok(_) => serde_json::json!({ "ok": true }).to_string(),
-        },
-        Request::Reconnect => {
-            core.reconnect();
-            serde_json::json!({ "ok": true }).to_string()
+        Request::Sni {
+            name,
+            candidates,
+            strict,
+        } => {
+            if let Some(ref pool) = candidates
+                && let Err(problem) = crate::transport::handshake::set_fronted_candidates(pool)
+            {
+                return refusal(&problem);
+            }
+            let result = if candidates.is_none() && name.contains(',') {
+                crate::transport::handshake::set_fronted_candidates(std::slice::from_ref(&name))
+            } else {
+                crate::transport::handshake::set_fronted_name(&name)
+            };
+            match result {
+                Err(problem) => refusal(&problem),
+                Ok(()) => {
+                    if let Some(strict) = strict {
+                        crate::transport::handshake::set_fronted_fallback(!strict);
+                    }
+                    crate::transport::carrier::unpark();
+                    serde_json::json!({
+                        "ok": true,
+                        "sni": crate::transport::handshake::fronted_name()
+                    })
+                    .to_string()
+                }
+            }
         }
+        Request::Handshake { mode, sni } => match crate::transport::Handshake::parse(&mode) {
+            None => refusal(&format!(
+                "`{mode}` is not a handshake strategy; it is one of named, no-sni, split, split-slow, fronted"
+            )),
+            Some(handshake) => {
+                if crate::transport::carrier::selected() == crate::transport::Choice::H3
+                    && !handshake.works_over_quic()
+                {
+                    return refusal(
+                        "the split strategies cut TCP segments and have nothing to cut over h3",
+                    );
+                }
+                if let Some(ref name) = sni {
+                    if handshake != crate::transport::Handshake::Fronted {
+                        return refusal(
+                            "sni names what `fronted` presents; it means nothing beside another handshake",
+                        );
+                    }
+                    if let Err(problem) = crate::transport::handshake::set_fronted_name(name) {
+                        return refusal(&problem);
+                    }
+                }
+                crate::transport::handshake::select(handshake);
+                crate::transport::carrier::unpark();
+                serde_json::json!({
+                    "ok": true,
+                    "handshake": handshake.name(),
+                    "sni": handshake.sni(),
+                })
+                .to_string()
+            }
+        },
+        Request::Transport { mode } => match crate::transport::Choice::parse(&mode) {
+            None => refusal(&format!("`{mode}` is not auto, h3 or h2")),
+            Some(choice) => {
+                if choice == crate::transport::Choice::H3
+                    && !crate::transport::handshake::selected().works_over_quic()
+                {
+                    return refusal(
+                        "the split strategies cut TCP segments and have nothing to cut over h3",
+                    );
+                }
+                crate::transport::carrier::select(choice);
+                crate::transport::carrier::unpark();
+                serde_json::json!({ "ok": true, "transport": choice.name() }).to_string()
+            }
+        },
+        Request::Reload => match enrolment {
+            Some(enrolment) => match enrolment.reload_from_disk() {
+                Ok((next, same_addresses)) => {
+                    if same_addresses && let Some(core) = core {
+                        core.reconnect();
+                    }
+                    serde_json::json!({
+                        "ok": true,
+                        "reloaded": true,
+                        "same_addresses": same_addresses,
+                        "restart_required": !same_addresses,
+                        "endpoint": next.endpoint_h3_v4(),
+                        "license": next.license,
+                    })
+                    .to_string()
+                }
+                Err(problem) => refusal(&problem.to_string()),
+            },
+            None => serde_json::json!({
+                "ok": true,
+                "reloaded": false,
+            })
+            .to_string(),
+        },
+        Request::Reconnect => match core {
+            Some(core) => {
+                core.reconnect();
+                serde_json::json!({ "ok": true }).to_string()
+            }
+            None => serde_json::json!({ "ok": true }).to_string(),
+        },
         Request::Stop => {
-            core.stop();
+            if let Some(core) = core {
+                core.stop();
+            }
+            if let Some(stop) = dns_stop {
+                let _ = stop.send(true);
+            }
             serde_json::json!({ "ok": true }).to_string()
         }
     }
 }
 
-fn status(core: &Core, resolver: &Resolver) -> String {
-    let (out_packets, out_bytes) = core.counters.out.read();
-    let (in_packets, in_bytes) = core.counters.back.read();
+fn status(core: Option<&Core>, resolver: &Resolver) -> String {
+    let (out_packets, out_bytes) = core.map(|c| c.counters.out.read()).unwrap_or((0, 0));
+    let (in_packets, in_bytes) = core.map(|c| c.counters.back.read()).unwrap_or((0, 0));
 
-    // Borrowed and dropped inside this statement: holding a watch borrow across anything else can
-    // block the engine's next update.
-    let phase = core.phase.borrow().clone();
-    let mut state = serde_json::json!({ "state": phase.name() });
-    match &phase {
-        Phase::Connecting { attempt } => state["attempt"] = (*attempt).into(),
-        Phase::Up { stages } => {
-            state["transport"] = stages.carrier().name().into();
-            state["stages"] = stages
-                .steps()
-                .into_iter()
-                .map(|(name, ms)| (format!("{name}_ms"), serde_json::Value::from(ms as u64)))
-                .collect::<serde_json::Map<_, _>>()
-                .into();
-            if let Some(path) = core.path() {
-                state["path"] = serde_json::json!({
-                    "rtt_ms": path.rtt.as_millis() as u64,
-                    "cwnd": path.cwnd,
-                    "sent": path.sent,
-                    "lost": path.lost,
-                    "datagrams": path.datagrams,
-                    "read": path.read,
-                });
+    let state = match core {
+        Some(core) => {
+            let phase = core.phase.borrow().clone();
+            let mut state = serde_json::json!({ "state": phase.name() });
+            match &phase {
+                Phase::Connecting { attempt } => state["attempt"] = (*attempt).into(),
+                Phase::Up { stages } => {
+                    state["transport"] = stages.carrier().name().into();
+                    state["handshake"] = crate::transport::handshake::selected().name().into();
+                    state["sni"] = crate::transport::handshake::fronted_name().into();
+                    state["stages"] = stages
+                        .steps()
+                        .into_iter()
+                        .map(|(name, ms)| {
+                            (format!("{name}_ms"), serde_json::Value::from(ms as u64))
+                        })
+                        .collect::<serde_json::Map<_, _>>()
+                        .into();
+                    if let Some(path) = core.path() {
+                        state["path"] = serde_json::json!({
+                            "rtt_ms": path.rtt.as_millis() as u64,
+                            "cwnd": path.cwnd,
+                            "sent": path.sent,
+                            "lost": path.lost,
+                            "datagrams": path.datagrams,
+                            "read": path.read,
+                        });
+                    }
+                }
+                Phase::Lost {
+                    reason,
+                    retry_in,
+                    blocked,
+                } => {
+                    state["reason"] = reason.as_str().into();
+                    state["retry_in_ms"] = (retry_in.as_millis() as u64).into();
+                    state["blocked"] = (*blocked).into();
+                }
             }
+            state
         }
-        Phase::Lost {
-            reason,
-            retry_in,
-            blocked,
-        } => {
-            state["reason"] = reason.as_str().into();
-            state["retry_in_ms"] = (retry_in.as_millis() as u64).into();
-            state["blocked"] = (*blocked).into();
+        None => {
+            serde_json::json!({
+                "state": "up",
+                "mode": "dns_only",
+                "transport": "direct",
+                "handshake": "direct",
+            })
         }
-    }
+    };
 
     let dns = resolver.stats();
+    let routes = match core {
+        Some(core) => written(core.routes().iter().copied()),
+        None => Vec::new(),
+    };
+    let leases = match core {
+        Some(core) => core.leases().len(),
+        None => resolver.leases().len(),
+    };
+    let ipv6 = match core {
+        Some(core) => match core.ipv6_support() {
+            crate::core::Ipv6Support::Carries => "carried",
+            crate::core::Ipv6Support::DoesNot => "not carried",
+            crate::core::Ipv6Support::Unknown => "not measured yet",
+        },
+        None => "carried",
+    };
+
     serde_json::json!({
         "ok": true,
         "tunnel": state,
-        "routes": written(core.routes().iter().copied()),
+        "routes": routes,
         "traffic": {
             "out": { "packets": out_packets, "bytes": out_bytes },
             "back": { "packets": in_packets, "bytes": in_bytes },
         },
         "level": crate::log::level().word().to_ascii_lowercase(),
-        "ipv6": match core.ipv6_support() {
-            crate::core::Ipv6Support::Carries => "carried",
-            crate::core::Ipv6Support::DoesNot => "not carried",
-            crate::core::Ipv6Support::Unknown => "not measured yet",
-        },
+        "ipv6": ipv6,
         "dns": {
             "queries": dns.queries.load(Relaxed),
             "answered": dns.answered.load(Relaxed),
             "failed": dns.failed.load(Relaxed),
             "routed": dns.routed.load(Relaxed),
-            // How many addresses are routed because a name resolved to them, as distinct from the
-            // prefixes the application asked for.
-            "leases": core.leases().len(),
+            "leases": leases,
         },
     })
     .to_string()
@@ -379,6 +573,10 @@ mod tests {
             Ok(Request::Status)
         ));
         assert!(matches!(
+            serde_json::from_str::<Request>(r#"{"command":"reload"}"#),
+            Ok(Request::Reload)
+        ));
+        assert!(matches!(
             serde_json::from_str::<Request>(r#"{"command":"reconnect"}"#),
             Ok(Request::Reconnect)
         ));
@@ -419,6 +617,53 @@ mod tests {
             Some(crate::log::Level::Debug)
         );
         assert_eq!(crate::log::Level::parse("loud"), None);
+    }
+
+    #[test]
+    fn sni_handshake_and_transport_commands_parse() {
+        let Ok(Request::Sni {
+            name,
+            candidates,
+            strict,
+        }) = serde_json::from_str::<Request>(r#"{"command":"sni","name":"one.example"}"#)
+        else {
+            panic!("sni did not read as itself");
+        };
+        assert_eq!(name, "one.example");
+        assert_eq!(candidates, None);
+        assert_eq!(strict, None);
+
+        let Ok(Request::Sni {
+            name,
+            candidates,
+            strict,
+        }) = serde_json::from_str::<Request>(
+            r#"{"command":"sni","name":"one.example","candidates":["one.example","two.example"],"strict":true}"#,
+        )
+        else {
+            panic!("sni with candidates and strict did not read as itself");
+        };
+        assert_eq!(name, "one.example");
+        assert_eq!(
+            candidates,
+            Some(vec!["one.example".to_string(), "two.example".to_string()])
+        );
+        assert_eq!(strict, Some(true));
+
+        let Ok(Request::Handshake { mode, sni }) = serde_json::from_str::<Request>(
+            r#"{"command":"handshake","mode":"fronted","sni":"two.example"}"#,
+        ) else {
+            panic!("handshake did not read as itself");
+        };
+        assert_eq!(mode, "fronted");
+        assert_eq!(sni.as_deref(), Some("two.example"));
+
+        let Ok(Request::Transport { mode }) =
+            serde_json::from_str::<Request>(r#"{"command":"transport","mode":"auto"}"#)
+        else {
+            panic!("transport did not read as itself");
+        };
+        assert_eq!(mode, "auto");
     }
 
     #[test]

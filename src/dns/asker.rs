@@ -27,12 +27,18 @@ use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 
-/// How long a reading of the port table is reused.
+/// How long a reading of the port table is reused when the queried port is already present in it.
 ///
 /// One reading per query would put two system calls and an allocation in front of every name the
-/// machine looks up. A second is short next to how long a program keeps a socket open and long next
-/// to how fast queries arrive.
+/// machine looks up. A second is short next to how long a persistent socket stays open, while
+/// [`MISS_COOLDOWN`] allows newly bound ephemeral ports to refresh the snapshot without permitting
+/// a flood of misses to re-read the table on every datagram.
 const TABLE_TTL: Duration = Duration::from_millis(1000);
+
+/// Minimum interval between port-table reads when a queried port is not found in the current
+/// snapshot. DNS stub resolvers bind a fresh ephemeral UDP port per query (RFC 5452), so a port
+/// missing from an older snapshot is the ordinary case for a new query and needs a fresh reading.
+const MISS_COOLDOWN: Duration = Duration::from_millis(20);
 
 /// The most process images remembered. A machine does not have thousands of distinct programs
 /// asking questions, and a bound is what keeps a machine that does from growing this without end.
@@ -136,15 +142,20 @@ impl Askers {
         let mut held = held
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let fresh = held
-            .as_ref()
-            .is_some_and(|snapshot| now.duration_since(snapshot.at) < TABLE_TTL);
-        if !fresh {
-            *held = Some(Snapshot {
-                at: now,
-                owners: read()?,
-            });
+        if let Some(snapshot) = held.as_ref()
+            && now.saturating_duration_since(snapshot.at) < TABLE_TTL
+        {
+            if let Some(&pid) = snapshot.owners.get(&port) {
+                return Some(pid);
+            }
+            if now.saturating_duration_since(snapshot.at) < MISS_COOLDOWN {
+                return None;
+            }
         }
+        *held = Some(Snapshot {
+            at: now,
+            owners: read()?,
+        });
         held.as_ref()?.owners.get(&port).copied()
     }
 
@@ -335,11 +346,17 @@ mod tests {
     fn the_table_is_not_read_again_within_its_lifetime() {
         let askers = Askers::new();
         let now = Instant::now();
-        // Whatever the machine really answers, the point is that the snapshot is taken once.
+        // Within MISS_COOLDOWN, a port miss reuses the snapshot rather than re-reading on a burst.
         let _ = askers.of_port(From::Udp(at(1)), now);
         let first = taken(&askers.udp);
-        let _ = askers.of_port(From::Udp(at(2)), now + TABLE_TTL / 2);
+        let _ = askers.of_port(From::Udp(at(2)), now + MISS_COOLDOWN / 2);
         assert_eq!(taken(&askers.udp), first);
+
+        // Past MISS_COOLDOWN, a port absent from the snapshot refreshes the table so newly bound
+        // ephemeral UDP ports are discovered.
+        let after = now + MISS_COOLDOWN * 2;
+        let _ = askers.of_port(From::Udp(at(3)), after);
+        assert_eq!(taken(&askers.udp), Some(after));
     }
 
     /// The two protocols keep their own readings. One shared between them would answer a TCP port

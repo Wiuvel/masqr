@@ -22,9 +22,14 @@
 //! working. Safe only when the resolver happens to be a public address is not safe enough.
 
 use std::net::IpAddr;
+use std::os::windows::process::CommandExt as _;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, FreeLibrary, NO_ERROR};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_NO_MORE_ITEMS, FreeLibrary, INVALID_HANDLE_VALUE, NO_ERROR,
+};
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
@@ -32,6 +37,9 @@ use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD, REG_MULTI_SZ,
     REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteKeyExW, RegEnumKeyExW,
     RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+};
+use windows_sys::Win32::System::Threading::{
+    INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
 
 use crate::dns::server::Resolver;
@@ -89,8 +97,71 @@ pub enum NameError {
 ///
 /// A claim that cannot be proved is undone before this returns, so a caller that falls back to
 /// something else is not falling back onto a rule still in place.
+static WATCHDOG_SPAWNED: AtomicBool = AtomicBool::new(false);
+
+const CONTROL_PIPE_PATH: &str = r"\\.\pipe\masqr";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const DETACHED_PROCESS: u32 = 0x0000_0008;
+const ERROR_PIPE_BUSY: i32 = 231;
+
+/// Spawn an elevated background watchdog bound to this process's PID so if `masqr.exe` crashes or
+/// is forcefully terminated while an NRPT rule is active, the watchdog immediately restores DNS.
+pub fn spawn_watchdog() {
+    if WATCHDOG_SPAWNED
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        WATCHDOG_SPAWNED.store(false, Ordering::SeqCst);
+        return;
+    };
+    let pid = std::process::id().to_string();
+    if Command::new(exe)
+        .args(["watchdog", "--pid", &pid])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .spawn()
+        .is_err()
+    {
+        WATCHDOG_SPAWNED.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Wait on `pid` (via `WaitForSingleObject`, 0% CPU), then sweep any remaining `masqr` NRPT rule
+/// unless another live `masqr.exe` instance is already owning the control pipe.
+pub fn watch_parent(pid: u32) -> usize {
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+        unsafe {
+            WaitForSingleObject(handle, INFINITE);
+            CloseHandle(handle);
+        }
+    }
+
+    // Brief grace in case a replacement core is taking over the pipe.
+    let another_core_alive = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(CONTROL_PIPE_PATH)
+    {
+        Ok(_) => true,
+        Err(err) => err.raw_os_error() == Some(ERROR_PIPE_BUSY),
+    };
+
+    if another_core_alive {
+        return 0;
+    }
+
+    release()
+}
+
 pub async fn take_over(resolver: &Resolver, server: IpAddr) -> Result<(), NameError> {
     claim(server)?;
+    spawn_watchdog();
 
     let name = canary();
     let arrived = resolver.watch_for(&name);
@@ -429,5 +500,24 @@ mod tests {
         let mut encoded = wide(EVERY_NAME);
         encoded.push(0);
         assert_eq!(encoded, vec![u16::from(b'.'), 0, 0]);
+    }
+
+    #[test]
+    fn watch_parent_waits_for_child_exit_without_panicking() {
+        let mut child = Command::new("cmd")
+            .args(["/c", "exit", "0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("spawn child");
+        let pid = child.id();
+        let wait_thread = std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        let removed = watch_parent(pid);
+        wait_thread.join().unwrap();
+        assert_eq!(removed, 0);
     }
 }

@@ -9,12 +9,15 @@
 //! when the tunnel does.
 
 use std::convert::Infallible;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::queue::PacketQueue;
 
-use crate::core::{Core, PathReading, Phase};
+use crate::core::{Core, Ipv6Support, PathReading, Phase};
 use crate::probe;
+use crate::tg_nat64::{self, TgNat64};
 use crate::transport::carrier::{self, Carrier, Plan};
 use crate::transport::{self, ConnectError, Stages, Tunnel};
 use crate::tun::Writer;
@@ -118,8 +121,10 @@ pub async fn run(
     // A tunnel already open when the one before it stopped: HTTP/3, opened while HTTP/2 carried.
     let mut handed: Option<Box<(Tunnel, Stages)>> = None;
     let mut endpoint_line = EndpointLine::new(core, &enrolment.current());
+    let mut last_tg_nat64 = false;
     loop {
         let identity = enrolment.current();
+        endpoint_line.refresh(core, &identity);
         let upgraded = handed.is_some();
         let opening = match handed.take() {
             Some(opened) => Ok(Ok(*opened)),
@@ -150,6 +155,29 @@ pub async fn run(
                     core.set_carries_ipv6(probe::carries_ipv6(&mut tunnel, inside).await);
                 }
 
+                let is_warp = !identity.access_token.contains('.');
+                if is_warp && core.ipv6_support() == Ipv6Support::Carries {
+                    if !upgraded {
+                        last_tg_nat64 = if let (Ok(v4), Ok(v6)) = (
+                            identity.assigned_v4.parse::<Ipv4Addr>(),
+                            identity.assigned_v6.parse::<Ipv6Addr>(),
+                        ) {
+                            let active = tg_nat64::probe_v4_blackhole(&mut tunnel, v4, v6).await;
+                            if active {
+                                notice!(
+                                    "tunnel",
+                                    "telegram DC2 IPv4 blackholed, IPv6 reachable — enabling 4->6 translation"
+                                );
+                            }
+                            active
+                        } else {
+                            false
+                        };
+                    }
+                } else {
+                    last_tg_nat64 = false;
+                }
+
                 // Whatever waited out the gap before this tunnel has been sent again by now, by
                 // the connections that sent it.
                 let stale = from_tun.drop_stale();
@@ -164,6 +192,7 @@ pub async fn run(
                     tunnel,
                     stages.carrier(),
                     &identity,
+                    last_tg_nat64,
                     &mut endpoint_line,
                     from_tun,
                     to_tun,
@@ -270,16 +299,31 @@ pub async fn run(
 /// HTTP/3 may be tried again it is opened beside this tunnel, which carries meanwhile, and the pump
 /// hands it over. The swap moves nothing the connections inside can see: the routes point at the
 /// adapter, and the endpoint gives the same device the same addresses over either carrier.
+#[allow(clippy::too_many_arguments)]
 async fn pump(
     tunnel: Tunnel,
     carrying: Carrier,
     identity: &Identity,
+    tg_nat64_active: bool,
     endpoint_line: &mut EndpointLine,
     from_tun: &PacketQueue,
     to_tun: &Writer,
     core: &Core,
 ) -> Stopped {
     let (mut sender, mut receiver, mut health) = tunnel.split();
+    let tg_nat64 = if tg_nat64_active
+        && let (Ok(v4), Ok(v6)) = (
+            identity.assigned_v4.parse::<Ipv4Addr>(),
+            identity.assigned_v6.parse::<Ipv6Addr>(),
+        ) {
+        Some(Arc::new(Mutex::new(TgNat64::new(
+            v4,
+            v6,
+            carrier::largest_packet(),
+        ))))
+    } else {
+        None
+    };
     // What QUIC had counted when the pump started, so the readings describe this tunnel's traffic
     // and not the exchange that opened it.
     let baseline = health
@@ -290,13 +334,26 @@ async fn pump(
         let mut batch: Vec<Vec<u8>> = Vec::with_capacity(BATCH);
         while from_tun.pop_batch(&mut batch, BATCH).await {
             let now = std::time::Instant::now();
+            let mut last_touched = None;
             for packet in &batch {
                 core.counters.out.record(packet.len());
                 // An address carrying traffic must not have its route expire underneath it: the
                 // next packet would leave by another interface with another source address, and
-                // the connection would be dead. One hash lookup and one clock read per packet.
-                if let Some(destination) = destination(packet) {
+                // the connection would be dead. Consecutive packets in a batch to the same
+                // destination share one touch.
+                if let Some(destination) = destination(packet)
+                    && last_touched != Some(destination)
+                {
                     core.leases().touch(destination, now);
+                    last_touched = Some(destination);
+                }
+            }
+            if let Some(ref nat) = tg_nat64 {
+                let mut guard = nat.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                for packet in &mut batch {
+                    if let Some(translated) = guard.translate_v4_to_v6(packet) {
+                        *packet = translated;
+                    }
                 }
             }
             sender
@@ -322,9 +379,16 @@ async fn pump(
             let Some(packet) = packet else {
                 return Err::<Infallible, String>("the endpoint closed the tunnel".to_string());
             };
-            core.counters.back.record(packet.len());
+            let translated = if let Some(ref nat) = tg_nat64 {
+                let mut guard = nat.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.translate_v6_to_v4(&packet)
+            } else {
+                None
+            };
+            let wire_pkt = translated.as_deref().unwrap_or(&packet);
+            core.counters.back.record(wire_pkt.len());
             to_tun
-                .send(&packet)
+                .send(wire_pkt)
                 .map_err(|e| format!("writing to the adapter: {e}"))?;
         }
     };
@@ -339,10 +403,14 @@ async fn pump(
             tokio::select! {
                 _ = tokio::time::sleep(PING_EVERY) => {}
                 _ = core.line_change() => {
-                    if endpoint_line.moved() {
+                    let moved = endpoint_line.moved();
+                    if moved {
                         carrier::unpark();
                     }
                     tokio::time::sleep(SETTLING).await;
+                    if moved && let Ok(true) = health.rebind() {
+                        info!("tunnel", "rebound QUIC socket after interface change");
+                    }
                 }
             }
             match tokio::time::timeout(PING_TIMEOUT, health.probe()).await {
@@ -439,14 +507,29 @@ struct EndpointLine {
     from: Option<std::net::IpAddr>,
 }
 
+fn parse_endpoint_ip(raw: &str) -> Option<std::net::IpAddr> {
+    raw.parse::<std::net::IpAddr>()
+        .ok()
+        .or_else(|| raw.parse::<std::net::SocketAddr>().ok().map(|addr| addr.ip()))
+}
+
 impl EndpointLine {
     fn new(core: &Core, identity: &Identity) -> Self {
         let ours = core.adapter().luid();
-        let endpoint = identity.endpoint_h3_v4().parse().ok();
+        let endpoint = parse_endpoint_ip(identity.endpoint_h3_v4());
         Self {
             ours,
             endpoint,
             from: endpoint.and_then(|to| crate::tun::outside::source_for(ours, to)),
+        }
+    }
+
+    fn refresh(&mut self, core: &Core, identity: &Identity) {
+        let endpoint = parse_endpoint_ip(identity.endpoint_h3_v4());
+        if endpoint != self.endpoint {
+            self.endpoint = endpoint;
+            self.ours = core.adapter().luid();
+            self.from = endpoint.and_then(|to| crate::tun::outside::source_for(self.ours, to));
         }
     }
 

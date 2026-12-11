@@ -23,6 +23,16 @@ use crate::warp::Identity;
 /// The authority the CONNECT request names. Not a host this core resolves or dials — the
 /// connection is already open to the endpoint; this is the tunnel's own address inside it.
 const CONNECT_AUTHORITY: &str = "cloudflareaccess.com:443";
+const TCP_CONNECT_WAIT: Duration = Duration::from_secs(4);
+
+#[cfg(target_os = "android")]
+const H2_STREAM_WINDOW: u32 = 2 * 1024 * 1024;
+#[cfg(target_os = "android")]
+const H2_CONN_WINDOW: u32 = 4 * 1024 * 1024;
+#[cfg(not(target_os = "android"))]
+const H2_STREAM_WINDOW: u32 = 8 * 1024 * 1024;
+#[cfg(not(target_os = "android"))]
+const H2_CONN_WINDOW: u32 = 16 * 1024 * 1024;
 
 /// The half that carries packets out.
 pub struct Sender {
@@ -66,12 +76,21 @@ impl Health {
 pub async fn connect(identity: &Identity) -> Result<(Tunnel, Stages), ConnectError> {
     let tls_config = super::tls::client_config(identity, b"h2")?;
 
-    let endpoint: std::net::IpAddr = identity
+    let peer: std::net::SocketAddr = identity
         .endpoint_h2_v4
-        .parse()
+        .parse::<std::net::SocketAddr>()
+        .or_else(|_| {
+            identity
+                .endpoint_h2_v4
+                .parse::<std::net::IpAddr>()
+                .map(|ip| std::net::SocketAddr::new(ip, 443))
+        })
         .map_err(|_| ConnectError::BadEndpoint(identity.endpoint_h2_v4.clone()))?;
+    let endpoint = peer.ip();
     let mark = Instant::now();
-    let tcp = TcpStream::connect((endpoint, 443)).await?;
+    let tcp = tokio::time::timeout(TCP_CONNECT_WAIT, TcpStream::connect(peer))
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "TCP connect timed out"))??;
     let tcp_ms = mark.elapsed().as_millis();
     // The tunnel carries interactive traffic inside one stream, so Nagle would batch a packet
     // against the next one and add its delay to every small write.
@@ -80,24 +99,37 @@ pub async fn connect(identity: &Identity) -> Result<(Tunnel, Stages), ConnectErr
     let mark = Instant::now();
     // How the ClientHello goes out is the one thing about this connection that is under
     // experiment. See handshake.rs.
-    let tls = super::handshake::connect_tls(tls_config, tcp, endpoint)
-        .await
-        .map_err(|e| {
-            // A handshake that ends in end-of-file said nothing about why: no alert, no
-            // ServerHello, just a closed connection. Measured on a filtered link, that is what a
-            // blocked SNI looks like from here — the transport is fine, and the same endpoint
-            // answers normally under a name nobody filters. Naming it beats reporting an
-            // unexplained EOF, because the fix is not in this core.
-            if e.kind() == std::io::ErrorKind::UnexpectedEof {
-                let handshake = super::handshake::selected();
-                ConnectError::HandshakeCut {
-                    sni: handshake.sni().unwrap_or_else(|| "none".to_owned()),
-                    how: handshake.name(),
-                }
-            } else {
-                ConnectError::Io(e)
+    let tls = tokio::time::timeout(
+        Duration::from_secs(4),
+        super::handshake::connect_tls(tls_config, tcp, endpoint),
+    )
+    .await
+    .map_err(|_| {
+        let handshake = super::handshake::selected();
+        ConnectError::HandshakeCut {
+            sni: handshake.sni().unwrap_or_else(|| "none".to_owned()),
+            how: handshake.name(),
+        }
+    })?
+    .map_err(|e| {
+        // A handshake that ends in EOF / reset / timeout on a filtered link indicates the
+        // presented SNI was dropped by DPI so the caller should rotate candidates.
+        if matches!(
+            e.kind(),
+            std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::TimedOut
+        ) {
+            let handshake = super::handshake::selected();
+            ConnectError::HandshakeCut {
+                sni: handshake.sni().unwrap_or_else(|| "none".to_owned()),
+                how: handshake.name(),
             }
-        })?;
+        } else {
+            ConnectError::Io(e)
+        }
+    })?;
     let tls_ms = mark.elapsed().as_millis();
 
     let mark = Instant::now();
@@ -107,8 +139,8 @@ pub async fn connect(identity: &Identity) -> Result<(Tunnel, Stages), ConnectErr
     // trip per window, which on a link with any latency at all is the ceiling on throughput long
     // before the link is. Eight megabytes is enough that the room outlasts the round trip.
     let (mut send_request, mut connection) = h2::client::Builder::new()
-        .initial_window_size(8 * 1024 * 1024)
-        .initial_connection_window_size(16 * 1024 * 1024)
+        .initial_window_size(H2_STREAM_WINDOW)
+        .initial_connection_window_size(H2_CONN_WINDOW)
         .handshake(tls)
         .await?;
     let http2_ms = mark.elapsed().as_millis();
@@ -121,13 +153,16 @@ pub async fn connect(identity: &Identity) -> Result<(Tunnel, Stages), ConnectErr
         let _ = connection.await;
     });
 
-    let request = http::Request::connect(CONNECT_AUTHORITY)
+    let mut builder = http::Request::connect(CONNECT_AUTHORITY)
         // Named by Cloudflare rather than by the RFC: these two headers are what select CONNECT-IP
         // on a plain CONNECT.
         .header("cf-connect-proto", "cf-connect-ip")
         .header("pq-enabled", "false")
-        .header("user-agent", "")
-        .body(())?;
+        .header("user-agent", "");
+    if identity.access_token.contains('.') {
+        builder = builder.header("x-rvn-lease", &identity.access_token);
+    }
+    let request = builder.body(())?;
 
     // `end_of_stream: false` is the point of the whole call: the request body stays open for as
     // long as the tunnel lives, because it IS the tunnel.

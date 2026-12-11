@@ -16,7 +16,7 @@
 //!
 //! Over QUIC only the first lever exists. The ClientHello travels inside the QUIC Initial, which a
 //! DPI can decrypt — its keys come from the packet itself — and there is no stream to cut. The name
-//! strategies apply to both carriers through [`Handshake::server_name`]; the split ones are
+//! strategies apply to both carriers through [`Handshake::sni`]; the split ones are
 //! HTTP/2's alone.
 //!
 //! The choice is process-wide and set once, like the log level: it belongs to a run, not to a
@@ -49,7 +49,7 @@ use crate::warp::CONNECT_SNI;
 /// under it, a tunnel opened under this name moved 76.8 KiB both ways and stayed up, while every
 /// other strategy died at 19.2 KiB. The endpoint does not read SNI, so the name costs nothing on
 /// the far side and buys the flow a classification that is not acted on.
-const FRONTED_SNI: &str = "www.cloudflare.com";
+pub const FRONTED_SNI: &str = "www.cloudflare.com";
 
 /// The name `fronted` presents in place of [`FRONTED_SNI`], when a run was given one.
 ///
@@ -58,27 +58,132 @@ const FRONTED_SNI: &str = "www.cloudflare.com";
 /// on the default one.
 static FRONTED_NAME: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
 
+/// Caller-supplied candidate names for the `fronted` strategy, tried in order when the active
+/// name is cut or left unanswered on a filtered link.
+static FRONTED_CANDIDATES: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
+
+/// Whether automatic rotation across caller-supplied candidates is enabled when the active fronted
+/// name is cut or left unanswered.
+static FRONTED_FALLBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+fn validate_dns_name(name: &str) -> Result<(), String> {
+    match rustls::pki_types::ServerName::try_from(name) {
+        Ok(rustls::pki_types::ServerName::DnsName(_)) => Ok(()),
+        _ => Err(format!("`{name}` is not a DNS name")),
+    }
+}
+
 /// Change the name the `fronted` strategy uses.
 ///
 /// Refused when it is not a DNS name — an address in SNI is forbidden, and `no-sni` is the strategy
 /// for sending none.
 pub fn set_fronted_name(name: &str) -> Result<(), String> {
-    match rustls::pki_types::ServerName::try_from(name) {
-        Ok(rustls::pki_types::ServerName::DnsName(_)) => {}
-        _ => return Err(format!("`{name}` is not a DNS name")),
-    }
-    FRONTED_NAME.write().unwrap().replace(name.to_owned());
+    validate_dns_name(name)?;
+    FRONTED_NAME
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .replace(name.to_owned());
     Ok(())
+}
+
+/// Replace the ordered pool of candidate SNI names for the `fronted` strategy.
+///
+/// When non-empty, the first entry also becomes the active fronted name unless one is set
+/// explicitly afterwards. Passing an empty slice clears the fallback pool without resetting the
+/// active name.
+pub fn set_fronted_candidates(names: &[String]) -> Result<(), String> {
+    let mut cleaned: Vec<String> = Vec::with_capacity(names.len());
+    for raw in names {
+        for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            validate_dns_name(part)?;
+            if !cleaned
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(part))
+            {
+                cleaned.push(part.to_owned());
+            }
+        }
+    }
+    if let Some(first) = cleaned.first() {
+        FRONTED_NAME
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(first.clone());
+    }
+    *FRONTED_CANDIDATES
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = cleaned;
+    Ok(())
+}
+
+/// The caller-supplied candidate SNI pool, in priority order.
+pub fn fronted_candidates() -> Vec<String> {
+    FRONTED_CANDIDATES
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Enable or disable automatic fallback across the candidate pool when the current fronted name is
+/// blocked.
+pub fn set_fronted_fallback(enabled: bool) {
+    FRONTED_FALLBACK.store(enabled, Ordering::Relaxed);
+}
+
+/// Whether automatic fallback across the candidate pool is enabled.
+pub fn fronted_fallback() -> bool {
+    FRONTED_FALLBACK.load(Ordering::Relaxed)
 }
 
 /// The name the `fronted` strategy uses.
 pub fn fronted_name() -> String {
     FRONTED_NAME
         .read()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_ref()
         .cloned()
         .unwrap_or_else(|| FRONTED_SNI.to_owned())
+}
+
+/// The ordered list of fronted SNI candidates starting from `current`, followed by the remaining
+/// entries in the caller-supplied candidate pool.
+pub fn fronted_candidates_from(current: &str) -> Vec<String> {
+    let pool = fronted_candidates();
+    fronted_candidates_with(current, &pool, fronted_fallback())
+}
+
+fn fronted_candidates_with(current: &str, pool: &[String], fallback: bool) -> Vec<String> {
+    let mut list = Vec::with_capacity(pool.len() + 1);
+    list.push(current.to_owned());
+    if !fallback || pool.is_empty() {
+        return list;
+    }
+    let idx = pool
+        .iter()
+        .position(|candidate| candidate.eq_ignore_ascii_case(current));
+    match idx {
+        Some(start) => {
+            for offset in 1..pool.len() {
+                let next = &pool[(start + offset) % pool.len()];
+                list.push(next.clone());
+            }
+        }
+        None => {
+            for candidate in pool {
+                list.push(candidate.clone());
+            }
+        }
+    }
+    list
+}
+
+/// Advance the active fronted SNI to the next candidate in the caller-supplied pool and return it.
+pub fn advance_fronted_name() -> String {
+    let current = fronted_name();
+    let candidates = fronted_candidates_from(&current);
+    let next = candidates.get(1).cloned().unwrap_or(current);
+    let _ = set_fronted_name(&next);
+    next
 }
 
 /// How long the second half of a split ClientHello is held back.
@@ -90,7 +195,8 @@ pub fn fronted_name() -> String {
 const SPLIT_DELAY: Duration = Duration::from_millis(40);
 
 /// How the ClientHello for the tunnel's TLS session is presented.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Handshake {
     /// The name Cloudflare's own client sends, in one write.
     ///
@@ -496,6 +602,7 @@ mod tests {
         use tokio::io::AsyncReadExt as _;
         use tokio::net::TcpListener;
 
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let name = CONNECT_SNI.as_bytes();
 
@@ -532,6 +639,7 @@ mod tests {
                 Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
             }
             fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+                #[allow(deprecated)]
                 rustls::crypto::ring::default_provider()
                     .signature_verification_algorithms
                     .supported_schemes()
@@ -592,7 +700,7 @@ mod tests {
             "the first segment is a part of the flight, not all of it"
         );
 
-        select(Handshake::Named);
+        select(DEFAULT);
     }
 
     /// The wrapper must not cost the connection its vectored writes.
@@ -661,5 +769,39 @@ mod tests {
     fn a_buffer_too_small_to_cut_is_left_whole() {
         assert_eq!(cut_point(&[], b"absent"), None);
         assert_eq!(cut_point(&[1], b"absent"), None);
+    }
+
+    #[test]
+    fn fronted_candidates_follow_the_ring_order() {
+        let pool = vec![
+            "alpha.example".to_owned(),
+            "beta.example".to_owned(),
+            "gamma.example".to_owned(),
+        ];
+        assert_eq!(
+            fronted_candidates_with("alpha.example", &pool, true),
+            vec!["alpha.example", "beta.example", "gamma.example"]
+        );
+        assert_eq!(
+            fronted_candidates_with("gamma.example", &pool, true),
+            vec!["gamma.example", "alpha.example", "beta.example"]
+        );
+        assert_eq!(
+            fronted_candidates_with("custom.example", &pool, true),
+            vec![
+                "custom.example",
+                "alpha.example",
+                "beta.example",
+                "gamma.example"
+            ]
+        );
+        assert_eq!(
+            fronted_candidates_with("beta.example", &pool, false),
+            vec!["beta.example"]
+        );
+        assert_eq!(
+            fronted_candidates_with("alpha.example", &[], true),
+            vec!["alpha.example"]
+        );
     }
 }

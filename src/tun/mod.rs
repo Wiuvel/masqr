@@ -48,10 +48,10 @@ pub const RING_CAPACITY: u32 = 0x40_0000;
 /// the device, but the removal is asynchronous and the name stays taken until it finishes. A core
 /// started the moment its predecessor exits therefore meets its own leftover, so this waits for a
 /// removal Windows is already performing rather than for anything this process could do to help.
-const NAME_RELEASE_BUDGET: Duration = Duration::from_secs(8);
+const NAME_RELEASE_BUDGET: Duration = Duration::from_secs(12);
 
 /// How often the name is asked for again while it is being waited for.
-const NAME_RELEASE_POLL: Duration = Duration::from_millis(250);
+const NAME_RELEASE_POLL: Duration = Duration::from_millis(200);
 
 #[derive(Debug, thiserror::Error)]
 /// Why the adapter, its addresses or its routes could not be made to say what was asked.
@@ -95,8 +95,20 @@ impl Adapter {
         let guid = adapter_guid(name);
         let wide_name = wide(name);
         let wide_type = wide(tunnel_type);
+        let tries = std::cell::Cell::new(0usize);
         let handle = create_waiting(
             || {
+                let attempt = tries.get() + 1;
+                tries.set(attempt);
+                // If the adapter name is still taken two seconds in, an orphaned device node from
+                // a process that exited without closing its handle may still be registered in the
+                // driver. Opening and closing it once asks Wintun to release the leftover node.
+                if attempt == 10 {
+                    let stale = unsafe { (wintun.open_adapter)(wide_name.as_ptr()) };
+                    if !stale.is_null() {
+                        unsafe { (wintun.close_adapter)(stale) };
+                    }
+                }
                 let handle = unsafe {
                     (wintun.create_adapter)(wide_name.as_ptr(), wide_type.as_ptr(), &guid)
                 };

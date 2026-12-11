@@ -24,6 +24,12 @@ use crate::transport::Tunnel;
 /// seconds is not an exit that is about to.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// When to send a second probe datagram if the first has not answered yet.
+///
+/// The probe is UDP over a freshly opened tunnel, and a single dropped packet would otherwise read
+/// as "this exit does not carry IPv6" for the rest of the session.
+const PROBE_RETRY_AFTER: Duration = Duration::from_millis(800);
+
 /// Who is asked. A resolver reachable over IPv6 from anywhere the tunnel could plausibly exit, and
 /// one the endpoint operates itself, so the answer describes the tunnel rather than the internet.
 const PROBE_RESOLVER: Ipv6Addr = Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111);
@@ -43,20 +49,34 @@ const NEXT_HEADER_UDP: u8 = 17;
 /// response is to leave v6 on the line rather than to refuse to run.
 pub async fn carries_ipv6(tunnel: &mut Tunnel, source: Ipv6Addr) -> bool {
     let packet = dns_over_ipv6(source, PROBE_RESOLVER, PROBE_PORT, PROBE_NAME);
-    if tunnel.send(packet).await.is_err() {
+    if tunnel.send(packet.clone()).await.is_err() {
         return false;
     }
 
     // A handful, not one: the tunnel carries whatever the endpoint sends, and an unrelated packet
-    // arriving first is not an answer to this question either way.
-    let deadline = tokio::time::Instant::now() + PROBE_TIMEOUT;
+    // arriving first is not an answer to this question either way. If nothing answers inside
+    // `PROBE_RETRY_AFTER`, send a second datagram so one lost UDP packet does not disable IPv6 for
+    // the whole session.
+    let started = tokio::time::Instant::now();
+    let retry_at = started + PROBE_RETRY_AFTER;
+    let deadline = started + PROBE_TIMEOUT;
+    let mut retried = false;
     loop {
-        let waited = tokio::time::timeout_at(deadline, tunnel.recv()).await;
+        let stop_at = if retried {
+            deadline
+        } else {
+            retry_at.min(deadline)
+        };
+        let waited = tokio::time::timeout_at(stop_at, tunnel.recv()).await;
         match waited {
             Ok(Ok(Some(reply))) if is_reply_to(&reply, source, PROBE_PORT) => return true,
             // Something else came back. Keep waiting: the deadline, not the packet, is what ends
             // this.
             Ok(Ok(Some(_))) => continue,
+            Err(_) if !retried && tokio::time::Instant::now() < deadline => {
+                retried = true;
+                let _ = tunnel.send(packet.clone()).await;
+            }
             _ => return false,
         }
     }

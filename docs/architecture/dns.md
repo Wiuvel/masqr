@@ -1,155 +1,65 @@
-# DNS
+# DNS Forwarder and Route Leases
 
-The piece that makes routing follow names instead of a snapshot of addresses. Without it the core
-can only carry what someone else resolved earlier, which is a losing race against any content
-network: the address handed to the browser is rarely the address that was cached.
+The local DNS subsystem couples split-tunnel routing directly to domain name resolution. Rather than relying on static IP lists that quickly drift from content delivery network (CDN) edge assignments, `masqr` intercepts local DNS queries, routes them to policy-selected upstreams, and installs host routes for resolved addresses before returning the answer to the application.
 
-Code: `src/dns/`.
+Implementation modules: `src/dns/`.
 
-## A forwarder, not a resolver
+## Transparent Wire Forwarding
 
-A query is matched against a policy, sent to whichever upstream that policy names, and the answer is
-returned **exactly as it came back** — records, flags, order, all untouched. This is not the thing
-that knows what a name means.
+`src/dns/server.rs` operates as a transparent DNS forwarder rather than a recursive or caching resolver:
 
-What the core keeps from the exchange is not the answer (Windows already caches that; a second cache
-would give the machine two opinions about one name) but the **addresses**, which become routes.
+- **Byte-Exact Responses**: Incoming queries are matched against the active policy, forwarded to the selected upstream, and returned to the caller unmodified (preserving all resource records, TTLs, flags, and record ordering).
+- **Single-Cache Model**: `masqr` does not cache DNS wire responses because the Windows DNS Client service (`Dnscache`) already maintains the system cache. Instead, `masqr` extracts the resolved IPv4 (`A`) and IPv6 (`AAAA`) addresses into its route lease table.
+- **Explicit `SERVFAIL` Generation**: The only DNS packet `masqr` constructs is a 12-byte header edit converting a query into a `SERVFAIL` (`RCODE = 2`) reply when an upstream fails or times out, preventing the caller from hanging on an unanswered loopback socket.
+- **Dual-Stack Transport**: The listener serves both UDP and TCP on the configured `--dns-listen` address (`127.0.0.1:53` in production) to support large responses that exceed UDP payload limits.
 
-There is exactly one message the resolver ever writes, and it writes it by editing the query's own
-header rather than by building anything: the failure reply. A forwarder that cannot reach an
-upstream has to say so — dropping the query instead would leave the machine waiting out its own
-timeouts with no other resolver to try, because this is the only one it has.
+| Parameter | Value | Purpose |
+| --------- | ----- | ------- |
+| `MAX_IN_FLIGHT` | 512 | Maximum concurrent DNS queries processed across UDP and TCP |
+| `MAX_MESSAGE` | 65535 | Maximum DNS wire message size in bytes |
+| `TCP_IDLE` | 30 s | Idle timeout for persistent inbound TCP DNS connections |
 
-It listens on **UDP and TCP**, because the protocol requires both and because the answers that need
-TCP are exactly the large ones a content network gives.
+## Defensive Wire Parsing (`src/dns/message.rs`)
 
-| Bound | Value | Why |
-| ----- | ----- | --- |
-| `MAX_IN_FLIGHT` | 512 | Queries being answered at once. |
-| `MAX_MESSAGE` | 65535 | The protocol's own ceiling. |
-| `TCP_IDLE` | 30 s | How long an idle TCP connection is held. |
+`src/dns/message.rs` parses DNS queries and responses without containing any packet serialisation code. Because DNS packets arrive from untrusted network upstreams, every offset, label length, and RFC 1035 compression pointer hop is strictly bounds-checked with a hard jump limit so malformed or cyclic messages return a structured error and never panic or loop indefinitely.
 
-## Reading messages
+## Policy Evaluation (`src/dns/policy.rs`)
 
-`src/dns/message.rs` reads DNS messages and **never builds one**. That is a decision rather than an
-omission: this core forwards queries and returns the answer it was given, byte for byte. Half a
-serialiser is how a forwarder starts quietly rewriting what it passes on.
+DNS policies are delivered over the control pipe via the [`dns`](../reference/control-pipe.md#dns) command and replaced atomically using an `ArcSwap`-style lock pattern. Policies are never mutated in place or partially merged.
 
-Everything is bounds-checked and every loop is bounded. A DNS message arrives from the network before
-anything has been decided about it, so a malformed one has to be an error and never a panic — and
-the two shapes that make that hard, compression pointers and label lengths, are the two the module
-is most careful about.
+Rules are evaluated in declaration order (**first match wins**). Each rule specifies two independent actions:
 
-## The policy
+1. **Upstream Selection (`resolver` and `via`)**: Determines which upstream server answers the query and whether the query travels through the WARP tunnel (`via: "tunnel"`, exposing the WARP exit location to the resolver) or over the physical network interface (`via: "direct"`, exposing the domestic ISP address for accurate regional CDN geolocation).
+2. **Route Installation (`route`)**: Determines whether `A` and `AAAA` addresses in the response are leased and added to the Wintun routing table. Keeping upstream selection separate from route installation allows GeoDNS/Smart DNS resolvers to return proxy edge addresses that remain on the direct link while other domains are routed into the tunnel.
 
-Data, handed over the control interface and **replaced whole**. Never edited in place and never
-merged: an application that can only say "this is the policy now" cannot leave the core holding half
-of an old one, and a reader never sees a set that existed at no point in time.
+Domain matching operates strictly on DNS label boundaries (case-insensitive ASCII): a `suffix` rule for `example.com` matches `example.com` and `sub.example.com`, but never matches `notexample.com`.
 
-**First match wins**, and the order is the application's.
+## Route Leases (`src/dns/lease.rs`)
 
-Each rule says two things, and they are deliberately separate:
+Removing a host route while a TCP or QUIC connection is actively using that destination IP forces subsequent packets out the physical interface with a different source IP, immediately breaking the connection. `Leases` prevents mid-connection route eviction through three rules:
 
-- **which upstream answers** — and which side of the tunnel that upstream is asked from (`via`). A
-  resolver reached through the tunnel sees the exit's location; one reached directly sees the line's.
-  See [upstreams](#upstreams) for how each is kept.
-- **whether the answers become routing** (`route`). "Ask through the tunnel" and "send the traffic
-  through the tunnel" are different questions, and a scoped resolver that hands back a front address
-  is exactly the case where they differ.
+- **Minimum Lease Floor (`MIN_LEASE = 10 min`)**: CDN records frequently advertise 30-second TTLs for load balancing. Every leased address is held for at least 10 minutes regardless of how short the DNS record's TTL is.
+- **Packet-Path Renewal (`Leases::touch`)**: Whenever the outbound packet pump forwards a packet to a leased destination IP, it extends the lease expiry to at least `now + MIN_LEASE` via a relaxed atomic update, deduplicated per destination across each 32-packet batch. Active connections never lose their route.
+- **Maximum Lease Ceiling (`MAX_LEASE = 1 h`) and Capacity Bound (`MAX_LEASES = 8192`)**: Record TTLs longer than 1 hour are clamped to `MAX_LEASE`, and if the table reaches 8192 entries, the entry closest to expiration is evicted first. Multiple domain names resolving to a shared CDN anycast address are tracked in a per-lease set of names.
 
-**Matching is by label, not by text.** A suffix rule for `example.com` covers `example.com` and
-`a.example.com`, and does **not** cover `notexample.com`.
+## Process Attribution (`src/dns/asker.rs`)
 
-A policy is validated when it is installed, not on the first query it decides — the previous policy
-is still in place, and a machine answering names by yesterday's rules is a working machine. It is
-refused for: a rule naming an undeclared resolver, a resolver declared twice, a rule matching an
-empty name, or a DoH resolver with no URL. See
-[control pipe → `dns`](../reference/control-pipe.md#dns).
+When a local DNS query arrives from `127.0.0.1:<port>`, `Asker::who_holds` identifies the originating Windows process by querying `GetExtendedUdpTable` (`UDP_TABLE_OWNER_PID`) and resolving the PID to its executable path via `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` and `QueryFullProcessImageNameW`.
 
-## Leases
+To keep per-query overhead near zero while accurately catching newly bound ephemeral UDP sockets (such as RFC 5452 random source ports allocated per query by `Dnscache`, `Discord.exe`, or `steam.exe`):
 
-The cache the DNS side keeps — deliberately not a cache of answers, but of which addresses were
-handed out and for how long they may be believed.
+- **Port Snapshot Cache (`TABLE_TTL = 1 s`, `MISS_COOLDOWN = 20 ms`)**: Hits against known ports are served from memory with zero syscalls for up to 1 second. If a query arrives from a newly allocated port not present in the snapshot, the table refreshes immediately provided at least 20 ms have elapsed since the previous snapshot read.
+- **Process Image Cache (`MAX_IMAGES = 512`)**: Resolved PID-to-executable paths are cached across snapshots for as long as the PID remains active in the UDP table.
 
-Two rules keep the table honest, and both exist because of the same hazard: taking a route away from
-a connection using it does not merely slow that connection down. The next packet leaves by another
-interface with another source address, and the connection is dead. So:
+Policy rules can match processes either by executable basename (for example, `discord.exe`) or by full normalized path.
 
-- a lease lasts at least **`MIN_LEASE` (10 min)**, however short the record's own TTL. A content
-  network hands out records that live thirty seconds, which describes how long its answer is worth
-  trusting, not how long a download takes;
-- a lease is renewed by **use**, not only by another answer — the packet path touches the expiry
-  through an atomic, so renewing needs only a shared borrow;
-- and no lease outlives **`MAX_LEASE` (1 h)**, whatever a record claims. A day-long TTL is a
-  statement about a name, not a licence to pin an address for a day.
+## Upstream Transports (`src/dns/upstream.rs`)
 
-Together: an address carrying traffic is never unrouted, and an address nobody has used since its
-record expired does not stay pinned for the rest of the session.
+`masqr` supports two upstream resolver protocols, both configured by literal IP address to avoid recursive bootstrap dependencies:
 
-`MAX_LEASES` (8192) bounds the table. Without it, a stream of answers naming fresh addresses would
-grow the machine's routing table without limit, and nothing in the protocol stops one.
+- **Plain DNS (`kind: "plain"`)**: Sends queries over UDP with automatic retry after 1.5 seconds (`UDP_FIRST_TRY`) inside the 4-second timeout window (`PLAIN_TIMEOUT`) so a single dropped Wi-Fi datagram recovers rapidly, and falls back to TCP automatically when the response has the `TC` (truncated) bit set.
+- **DNS-over-HTTPS (`kind: "doh"`)**: Sends wire-format DNS queries via HTTP/2 `POST` (`application/dns-message`) to the configured `url`, dialling the literal `address` directly while verifying the server's TLS certificate against the hostname in `url`.
 
-One address may be held by several names — two names on one content network share addresses
-constantly — which is why a lease cannot be dropped just because one of its names expired.
+### Strong-Host Source Binding for Direct Upstreams
 
-## Which program asked
-
-A query arrives as a datagram from a port on loopback, and Windows knows which process owns that
-port. That is the whole mechanism (`src/dns/asker.rs`), and it is worth being precise about what it
-buys.
-
-It does **not** let the core route by process — a routing table decides by destination and nothing
-else. What it lets a policy say is *when this program asks, the answer becomes routing*, and the
-program's traffic then follows the route like anyone else's.
-
-The failure mode is **over-inclusion**: another program asking the same name gets the same route.
-That is the safe direction, and exactly what a rule about the name alone would already have done.
-The opposite — keeping one program out while others are let in — cannot be built this way and is not
-attempted here.
-
-A rule names a program by **file name or by full path**, because an application writes whichever it
-has: a list of base programs is written as file names, a program the user picked is written as the
-path they picked.
-
-Two caches, for two different reasons: the table of ports is re-read on a short timer
-(`TABLE_TTL`, 1 s) because it changes constantly and reading it costs a pair of system calls; a
-process's own image path never changes, so that is remembered (up to `MAX_IMAGES`, 512) until the
-table stops mentioning it.
-
-## Upstreams
-
-A query is forwarded byte for byte and the reply is returned byte for byte. Nothing in
-`src/dns/upstream.rs` builds or rewrites a message; the only thing read out of a reply before it is
-passed on is enough of the header to be sure it belongs to the query.
-
-Two transports, and the difference between them is not how they are dialled but what a filtered line
-can do to them:
-
-- **Plain** DNS is readable and forgeable in flight, which is why an application keeps a resolver on
-  it only for names it is content to expose. UDP, with TCP as the fallback the protocol requires.
-- **DoH** is neither, which is why everything that matters goes over it. The resolver is declared
-  with an address *and* a URL: the address is what is dialled, and the name in the URL is what the
-  certificate is checked against.
-
-A resolver is always declared by **address, never by name** — a resolver that had to be resolved
-first is a resolver that cannot answer the first question of a session.
-
-**Which side a query leaves by.** A resolver declared as reached through the tunnel is reached that
-way because its address is routed there, and it is asked with an ordinary socket.
-
-A resolver declared as reached directly is asked **from the line's own address** for it. Its address
-being routed into the tunnel does not change that. An application routes the public resolvers'
-addresses in so a browser's own secure DNS is carried, and those are often the very resolvers the
-policy names for answers that have to come from the machine's side. Windows sends with the strong
-host model: a socket bound to an address only takes routes on the interface that owns it, and the
-host route into the adapter is not one of them.
-
-The line's address for a destination is found the way the stack itself picks a route, with this
-core's adapter left out: longest prefix, then lowest metric (route plus interface), among connected
-interfaces. The stack then names the source address on that interface (`src/tun/outside.rs`). A
-resolver behind a VPN is therefore asked by the VPN's route, not by the default one. The lookup walks
-the routing table, so each answer is kept until the line changes, and at most for 30 s. When no
-interface but the adapter has a route, the query goes wherever the routing table sends it.
-
-A DoH client dials from one address for its life. When the line's address changes, the client is
-replaced, and its pool and TLS session with it.
+Public DNS addresses (such as `1.1.1.1` or `8.8.8.8`) are frequently routed into the Wintun adapter so browser DoH traffic passes through WARP, while simultaneously being used as `via: "direct"` upstreams by the local forwarder. To ensure `via: "direct"` queries bypass the Wintun adapter, `tun::outside::source_for` inspects the Windows IP routing table excluding the Wintun interface LUID, selects the best physical interface by longest prefix match and lowest combined route + interface metric, and binds the outbound UDP/TCP socket to that interface's local IP address. Under the Windows strong host model, packets from a socket bound to a physical interface's IP never enter the Wintun adapter.

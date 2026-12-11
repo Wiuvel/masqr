@@ -50,15 +50,26 @@
 #[macro_use]
 pub mod log;
 
+/// Crate version shared across Windows CLI and Android UniFFI builds.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[cfg(windows)]
 pub mod control;
+#[cfg(windows)]
 pub mod core;
+#[cfg(windows)]
 pub mod dns;
+#[cfg(windows)]
 pub mod engine;
 pub mod ip;
+#[cfg(windows)]
 pub mod link;
+#[cfg(windows)]
 pub mod names;
 pub mod probe;
 pub mod queue;
+pub mod tg_nat64;
 pub mod transport;
+#[cfg(windows)]
 pub mod tun;
 pub mod warp;

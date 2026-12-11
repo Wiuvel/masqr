@@ -73,10 +73,16 @@ const PATH_POLL: Duration = Duration::from_millis(20);
 /// This is what lets [`Health::probe`] ask its question passively: while the connection lives,
 /// something arrives from the endpoint at least this often — the acknowledgement of a PING if
 /// nothing else.
+#[cfg(target_os = "android")]
+const KEEP_ALIVE: Duration = Duration::from_secs(15);
+#[cfg(not(target_os = "android"))]
 const KEEP_ALIVE: Duration = Duration::from_secs(2);
 
 /// How long the connection survives hearing nothing at all. The engine's own check notices sooner;
 /// this is what ends a connection nothing is asking about.
+#[cfg(target_os = "android")]
+const IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+#[cfg(not(target_os = "android"))]
 const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The most outgoing datagram bytes QUIC holds before a send waits.
@@ -85,7 +91,10 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 /// flow queueing and CoDel decide what goes next and what is dropped; a packet waiting in QUIC's
 /// buffer is in a plain FIFO that decides nothing. About two dozen full packets keeps the path fed
 /// without moving the queue out of the place built to manage it.
+#[cfg(target_os = "android")]
 const SEND_BUFFER: usize = 32 * 1024;
+#[cfg(not(target_os = "android"))]
+const SEND_BUFFER: usize = 64 * 1024;
 
 /// How often [`Health::probe`] looks for word from the endpoint.
 const PROBE_POLL: Duration = Duration::from_millis(50);
@@ -272,9 +281,16 @@ impl Health {
         }
     }
 
+    /// Bind a fresh UDP socket so an active QUIC connection can migrate across interfaces.
+    pub fn rebind(&self) -> Result<(), ConnectError> {
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        self.session.link.endpoint.rebind(socket)?;
+        Ok(())
+    }
+
     /// Wait for word from the endpoint, and give QUIC's round-trip estimate when it comes.
     ///
-    /// HTTP/2's ping has no counterpart to call here, and it is not needed: with [`KEEP_ALIVE`]
+    /// HTTP/2's ping has no counterpart to call here, and it is not needed: with `KEEP_ALIVE`
     /// running, a live connection hears from the endpoint within a couple of seconds whatever the
     /// traffic, and a dead one does not. The round trip is QUIC's own, taken from acknowledgements
     /// — the time a packet spends on the path, with none of this side's queueing in it.
@@ -434,11 +450,16 @@ async fn wait_for_room(connection: &quinn::Connection, needed: usize) -> Result<
 
 fn transport_config() -> quinn::TransportConfig {
     let mut transport = quinn::TransportConfig::default();
+    let mut mtu = quinn::MtuDiscoveryConfig::default();
+    mtu.upper_bound(if cfg!(target_os = "android") { 1400 } else { 1452 })
+        .black_hole_cooldown(Duration::from_secs(30));
     transport
+        .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()))
+        .mtu_discovery_config(Some(mtu))
         .max_idle_timeout(Some(
             IDLE_TIMEOUT
                 .try_into()
-                .expect("ten seconds is a valid idle timeout"),
+                .expect("idle timeout fits quinn VarInt"),
         ))
         .keep_alive_interval(Some(KEEP_ALIVE))
         .datagram_send_buffer_size(SEND_BUFFER)
@@ -450,10 +471,11 @@ fn transport_config() -> quinn::TransportConfig {
 /// Open the tunnel: QUIC with the enrolled identity, SETTINGS both ways, then CONNECT.
 pub async fn connect(identity: &Identity) -> Result<(Tunnel, Stages), ConnectError> {
     let written = identity.endpoint_h3_v4();
-    let address: IpAddr = written
-        .parse()
+    let peer: SocketAddr = written
+        .parse::<SocketAddr>()
+        .or_else(|_| written.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, 443)))
         .map_err(|_| ConnectError::BadEndpoint(written.to_string()))?;
-    connect_at(identity, SocketAddr::new(address, 443)).await
+    connect_at(identity, peer).await
 }
 
 /// The same, to a given address and port.
@@ -536,7 +558,13 @@ async fn connect_at(
 
         let mark = Instant::now();
         let (mut request, mut response) = connection.open_bi().await?;
-        request.write_all(&http3::headers_frame(&REQUEST)).await?;
+        if identity.access_token.contains('.') {
+            let mut fields = REQUEST.to_vec();
+            fields.push((b"x-rvn-lease", identity.access_token.as_bytes()));
+            request.write_all(&http3::headers_frame(&fields)).await?;
+        } else {
+            request.write_all(&http3::headers_frame(&REQUEST)).await?;
+        }
         let status = read_response(&mut response).await?;
         Ok((control, request, response, status, settings_ms, mark))
     };
@@ -622,6 +650,7 @@ mod tests {
     /// Its certificate carries a key of its own, and the identity handed back pins that key, so the
     /// client's verifier runs exactly as it does against the real endpoint.
     async fn stand_in(answer: Answer) -> (SocketAddr, Identity, Read) {
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
 
         let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("a key");
@@ -808,5 +837,31 @@ mod tests {
         .await
         .expect("GOAWAY within two seconds");
         assert!(matches!(ended, ConnectError::GoingAway), "{ended}");
+    }
+
+    #[test]
+    fn transport_config_builds_with_bbr_and_mtu_discovery() {
+        let _cfg = transport_config();
+    }
+
+    #[tokio::test]
+    async fn live_quic_tunnel_supports_socket_rebind() {
+        let (address, identity, _read) = stand_in(Answer::Open).await;
+        let (mut tunnel, _) = connect_at(&identity, address)
+            .await
+            .expect("the stand-in opens the tunnel");
+        let TunnelHealth::H3(ref health) = tunnel.health else {
+            panic!("expected H3 health");
+        };
+        health.rebind().expect("rebind succeeds on open endpoint");
+
+        let sent = packet();
+        tunnel.send(sent.clone()).await.expect("send after rebind");
+        let back = tokio::time::timeout(Duration::from_secs(2), tunnel.recv())
+            .await
+            .expect("echo after rebind")
+            .expect("no error")
+            .expect("packet");
+        assert_eq!(&back[20..], &sent[20..]);
     }
 }

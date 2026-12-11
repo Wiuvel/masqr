@@ -35,6 +35,7 @@ pub struct Wintun {
     library: HMODULE,
     pub create_adapter:
         unsafe extern "system" fn(*const u16, *const u16, *const [u8; 16]) -> AdapterHandle,
+    pub open_adapter: unsafe extern "system" fn(*const u16) -> AdapterHandle,
     pub close_adapter: unsafe extern "system" fn(AdapterHandle),
     pub get_adapter_luid: unsafe extern "system" fn(AdapterHandle, *mut u64),
     pub get_running_driver_version: unsafe extern "system" fn() -> u32,
@@ -105,6 +106,7 @@ impl Wintun {
         Ok(Self {
             library,
             create_adapter: symbol!("WintunCreateAdapter"),
+            open_adapter: symbol!("WintunOpenAdapter"),
             close_adapter: symbol!("WintunCloseAdapter"),
             get_adapter_luid: symbol!("WintunGetAdapterLUID"),
             get_running_driver_version: symbol!("WintunGetRunningDriverVersion"),

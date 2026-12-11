@@ -76,6 +76,12 @@ pub struct Record {
     pub ttl: u32,
 }
 
+/// Check if the reply message has the Authenticated Data (AD) bit set (RFC 2535 / RFC 4035 / RFC 6840).
+/// Bit 5 of byte 3 (flags byte 2, mask 0x20).
+pub fn is_authenticated_data(message: &[u8]) -> bool {
+    message.len() >= HEADER_LEN && (message[3] & 0x20) != 0
+}
+
 /// Read the question out of a query.
 ///
 /// Only the first question is read. A message may declare several, but no resolver in practice
@@ -489,5 +495,13 @@ mod tests {
     fn a_message_with_no_question_is_not_a_query() {
         let message = Builder::header(1, 0, 0).done();
         assert_eq!(read_query(&message), Err(MessageError::NoQuestion));
+    }
+
+    #[test]
+    fn authenticated_data_flag_is_detected() {
+        let mut message = Builder::header(1, 1, 0).done();
+        assert!(!is_authenticated_data(&message));
+        message[3] |= 0x20;
+        assert!(is_authenticated_data(&message));
     }
 }

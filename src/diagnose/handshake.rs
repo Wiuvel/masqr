@@ -32,6 +32,8 @@ pub async fn run(
     identity: &Identity,
     only: Option<Handshake>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // Measure the exact fronted SNI in place rather than rotating across fallback candidates.
+    masqr::transport::handshake::set_fronted_fallback(false);
     let inside: std::net::Ipv4Addr = identity.assigned_v4.parse()?;
 
     // Which interface the connection actually leaves by, before a single strategy is tried.

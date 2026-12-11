@@ -34,7 +34,7 @@
 //! backlog here, where it is served per flow and CoDel decides what it costs.
 //!
 //! Constants are `fq_codel`'s published defaults, and the interval is then measured; see
-//! [`Inner::observe_rtt`].
+//! [`PacketQueue::observe_rtt`].
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -247,7 +247,7 @@ impl PacketQueue {
         self.inner.lock().expect("queue lock").observe_rtt(rtt);
     }
 
-    /// Drop what waited longer than [`STALE_AFTER`], and say how many. Called as a tunnel comes up,
+    /// Drop what waited longer than `STALE_AFTER`, and say how many. Called as a tunnel comes up,
     /// when the queue may be holding everything that arrived while there was none.
     pub fn drop_stale(&self) -> usize {
         self.inner

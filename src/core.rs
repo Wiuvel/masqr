@@ -442,7 +442,7 @@ impl RouteSink for Core {
             .unwrap_or(0)
     }
 
-    /// Looked up once per destination and line, and again after [`LINE_SOURCE_TTL`]: the lookup
+    /// Looked up once per destination and line, and again after `LINE_SOURCE_TTL`: the lookup
     /// walks a routing table this core alone fills with hundreds of rows, and it is asked on every
     /// query a direct resolver answers.
     ///

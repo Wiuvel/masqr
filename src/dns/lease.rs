@@ -123,13 +123,16 @@ impl Leases {
 
     /// Renew the lease on an address that is carrying traffic.
     ///
-    /// Called from the packet path, so it takes a shared borrow and writes one integer. An address
-    /// nothing has sent to in [`MIN_LEASE`] is one whose expiry is allowed to arrive.
+    /// Called from the packet path, so it takes a shared borrow and writes one integer only when
+    /// the stored expiry sits below the new floor. An address nothing has sent to in [`MIN_LEASE`]
+    /// is one whose expiry is allowed to arrive.
     pub fn touch(&self, address: IpAddr, now: Instant) {
         let held = self.read();
         if let Some(lease) = held.get(&address) {
             let floor = self.millis(now) + MIN_LEASE.as_millis() as u64;
-            lease.expires_ms.fetch_max(floor, Ordering::Relaxed);
+            if lease.expires_ms.load(Ordering::Relaxed) < floor {
+                lease.expires_ms.fetch_max(floor, Ordering::Relaxed);
+            }
         }
     }
 

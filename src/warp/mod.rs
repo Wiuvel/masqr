@@ -7,6 +7,8 @@ pub mod enrolment;
 pub mod identity;
 pub mod keys;
 
-pub use api::{ApiError, CONNECT_SNI, ENDPOINT_H2_V4, register};
+pub use api::{
+    ApiError, CONNECT_SNI, ENDPOINT_H2_V4, WarpRegRelayConfig, register, register_with_fallback,
+};
 pub use enrolment::{Enrolment, EnrolmentError, refusal_is_about_the_device};
 pub use identity::{Identity, IdentityError};
