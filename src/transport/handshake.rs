@@ -646,6 +646,7 @@ mod tests {
             }
         }
 
+        #[allow(deprecated)]
         let config = Arc::new(
             rustls::ClientConfig::builder()
                 .dangerous()

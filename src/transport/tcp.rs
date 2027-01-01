@@ -24,15 +24,21 @@ use crate::warp::Identity;
 /// connection is already open to the endpoint; this is the tunnel's own address inside it.
 const CONNECT_AUTHORITY: &str = "cloudflareaccess.com:443";
 const TCP_CONNECT_WAIT: Duration = Duration::from_secs(4);
+const H2_EXCHANGE_WAIT: Duration = Duration::from_secs(4);
 
 #[cfg(target_os = "android")]
 const H2_STREAM_WINDOW: u32 = 2 * 1024 * 1024;
 #[cfg(target_os = "android")]
 const H2_CONN_WINDOW: u32 = 4 * 1024 * 1024;
+#[cfg(target_os = "android")]
+const TCP_SOCKET_BUF: usize = 1024 * 1024;
 #[cfg(not(target_os = "android"))]
 const H2_STREAM_WINDOW: u32 = 8 * 1024 * 1024;
 #[cfg(not(target_os = "android"))]
 const H2_CONN_WINDOW: u32 = 16 * 1024 * 1024;
+#[cfg(not(target_os = "android"))]
+const TCP_SOCKET_BUF: usize = 4 * 1024 * 1024;
+const H2_MAX_FRAME_SIZE: u32 = 64 * 1024;
 
 /// The half that carries packets out.
 pub struct Sender {
@@ -90,11 +96,21 @@ pub async fn connect(identity: &Identity) -> Result<(Tunnel, Stages), ConnectErr
     let mark = Instant::now();
     let tcp = tokio::time::timeout(TCP_CONNECT_WAIT, TcpStream::connect(peer))
         .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "TCP connect timed out"))??;
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "TCP connect timed out")
+        })??;
     let tcp_ms = mark.elapsed().as_millis();
     // The tunnel carries interactive traffic inside one stream, so Nagle would batch a packet
     // against the next one and add its delay to every small write.
     tcp.set_nodelay(true)?;
+    let sock_ref = socket2::SockRef::from(&tcp);
+    let _ = sock_ref.set_recv_buffer_size(TCP_SOCKET_BUF);
+    let _ = sock_ref.set_send_buffer_size(TCP_SOCKET_BUF);
+    let _ = sock_ref.set_tcp_keepalive(
+        &socket2::TcpKeepalive::new()
+            .with_time(Duration::from_secs(15))
+            .with_interval(Duration::from_secs(5)),
+    );
 
     let mark = Instant::now();
     // How the ClientHello goes out is the one thing about this connection that is under
@@ -138,11 +154,18 @@ pub async fn connect(identity: &Identity) -> Result<(Tunnel, Stages), ConnectErr
     // window that small means the endpoint must be asked for room again every 64 KiB — one round
     // trip per window, which on a link with any latency at all is the ceiling on throughput long
     // before the link is. Eight megabytes is enough that the room outlasts the round trip.
-    let (mut send_request, mut connection) = h2::client::Builder::new()
-        .initial_window_size(H2_STREAM_WINDOW)
-        .initial_connection_window_size(H2_CONN_WINDOW)
-        .handshake(tls)
-        .await?;
+    let (mut send_request, mut connection) = tokio::time::timeout(
+        H2_EXCHANGE_WAIT,
+        h2::client::Builder::new()
+            .initial_window_size(H2_STREAM_WINDOW)
+            .initial_connection_window_size(H2_CONN_WINDOW)
+            .max_frame_size(H2_MAX_FRAME_SIZE)
+            .handshake(tls),
+    )
+    .await
+    .map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::TimedOut, "HTTP/2 handshake timed out")
+    })??;
     let http2_ms = mark.elapsed().as_millis();
     // Taken before the connection is handed to its task, because that is the only moment it can be.
     let ping_pong = connection
@@ -160,7 +183,7 @@ pub async fn connect(identity: &Identity) -> Result<(Tunnel, Stages), ConnectErr
         .header("pq-enabled", "false")
         .header("user-agent", "");
     if identity.access_token.contains('.') {
-        builder = builder.header("x-rvn-lease", &identity.access_token);
+        builder = builder.header("x-masque-lease", &identity.access_token);
     }
     let request = builder.body(())?;
 
@@ -168,7 +191,14 @@ pub async fn connect(identity: &Identity) -> Result<(Tunnel, Stages), ConnectErr
     // long as the tunnel lives, because it IS the tunnel.
     let mark = Instant::now();
     let (response, outbound) = send_request.send_request(request, false)?;
-    let response = response.await?;
+    let response = tokio::time::timeout(H2_EXCHANGE_WAIT, response)
+        .await
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "HTTP/2 CONNECT response timed out",
+            )
+        })??;
     let connect_ms = mark.elapsed().as_millis();
     if !response.status().is_success() {
         return Err(ConnectError::Refused(response.status()));
@@ -218,17 +248,21 @@ impl Sender {
         if self.staging.is_empty() {
             return Ok(());
         }
-        let frame = self.staging.split().freeze();
+        let mut frame = self.staging.split().freeze();
 
-        self.outbound.reserve_capacity(frame.len());
-        while self.outbound.capacity() < frame.len() {
-            match std::future::poll_fn(|cx| self.outbound.poll_capacity(cx)).await {
-                Some(Ok(_)) => {}
-                Some(Err(e)) => return Err(e.into()),
-                None => return Err(ConnectError::Closed),
+        while !frame.is_empty() {
+            self.outbound.reserve_capacity(frame.len());
+            while self.outbound.capacity() == 0 {
+                match std::future::poll_fn(|cx| self.outbound.poll_capacity(cx)).await {
+                    Some(Ok(_)) => {}
+                    Some(Err(e)) => return Err(e.into()),
+                    None => return Err(ConnectError::Closed),
+                }
             }
+            let avail = self.outbound.capacity().min(frame.len());
+            let chunk = frame.split_to(avail);
+            self.outbound.send_data(chunk, false)?;
         }
-        self.outbound.send_data(frame, false)?;
         Ok(())
     }
 }

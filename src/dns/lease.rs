@@ -145,6 +145,37 @@ impl Leases {
         held.len() != before
     }
 
+    /// Explicitly remove an address from the table (e.g. when a priority rule supersedes a bypass).
+    pub fn remove(&self, address: IpAddr) -> bool {
+        self.write().remove(&address).is_some()
+    }
+
+    /// Record a single IP address with an explicit TTL (used for DPI/game bypass leases).
+    pub fn record_ip(&self, address: IpAddr, reason: &str, ttl: Duration, now: Instant) -> bool {
+        let expires_ms = self.millis(now) + ttl.as_millis() as u64;
+        let mut held = self.write();
+        match held.get_mut(&address) {
+            Some(lease) => {
+                lease.expires_ms.fetch_max(expires_ms, Ordering::Relaxed);
+                lease.names.insert(reason.to_owned());
+                false
+            }
+            None => {
+                if held.len() >= MAX_LEASES {
+                    Self::evict_one(&mut held);
+                }
+                held.insert(
+                    address,
+                    Lease {
+                        expires_ms: AtomicU64::new(expires_ms),
+                        names: BTreeSet::from([reason.to_owned()]),
+                    },
+                );
+                true
+            }
+        }
+    }
+
     /// Every address held right now.
     pub fn addresses(&self) -> Vec<IpAddr> {
         self.read().keys().copied().collect()

@@ -245,7 +245,13 @@ pub async fn register_with_fallback(cfg: &WarpRegRelayConfig) -> Result<Identity
     );
 
     if let Some(url) = relay_url {
-        match register_against(url, relay_auth, Duration::from_secs(5), Duration::from_secs(10)).await
+        match register_against(
+            url,
+            relay_auth,
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+        )
+        .await
         {
             Ok(identity) => {
                 notice!("warp", "registered via zero-trust relay");
@@ -363,6 +369,8 @@ async fn register_against(
     connect_timeout: Duration,
     req_timeout: Duration,
 ) -> Result<Identity, ApiError> {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let client = reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .connect_timeout(connect_timeout)
@@ -374,18 +382,20 @@ async fn register_against(
     let wg_public = super::keys::generate_wireguard_public();
     let reg_path = format!("/{API_VERSION}/reg");
     let reg_req = apply_relay_auth(
-        client.post(format!("{base}{reg_path}")).json(&RegisterRequest {
-            key: wg_public,
-            install_id: "",
-            fcm_token: "",
-            tos: now_as_cloudflare_string(),
-            model: "PC",
-            serial_number: random_serial(),
-            os_version: "",
-            key_type: "curve25519",
-            tunnel_type: "wireguard",
-            locale: "en-US",
-        }),
+        client
+            .post(format!("{base}{reg_path}"))
+            .json(&RegisterRequest {
+                key: wg_public,
+                install_id: "",
+                fcm_token: "",
+                tos: now_as_cloudflare_string(),
+                model: "PC",
+                serial_number: random_serial(),
+                os_version: "",
+                key_type: "curve25519",
+                tunnel_type: "wireguard",
+                locale: "en-US",
+            }),
         relay_auth,
         "POST",
         &reg_path,
@@ -511,8 +521,15 @@ mod tests {
 
         let hashed = normalize_device_hwid(Some("desktop-machine-guid-123"));
         assert_eq!(hashed.len(), 64);
-        assert!(hashed.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
-        assert_eq!(hashed, normalize_device_hwid(Some("desktop-machine-guid-123")));
+        assert!(
+            hashed
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
+        assert_eq!(
+            hashed,
+            normalize_device_hwid(Some("desktop-machine-guid-123"))
+        );
 
         let generated = normalize_device_hwid(None);
         assert_eq!(generated.len(), 64);
@@ -545,6 +562,10 @@ mod tests {
         assert_eq!(sig_a.len(), 64);
         assert_eq!(sig_a, sig_b);
         assert_ne!(sig_a, sig_other);
-        assert!(sig_a.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert!(
+            sig_a
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
     }
 }

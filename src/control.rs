@@ -51,7 +51,31 @@ enum Request {
     Routes {
         set: Vec<String>,
         #[serde(default)]
+        bypass: Vec<String>,
+        #[serde(default)]
+        protected: Vec<String>,
+        #[serde(default)]
+        server_priority: Vec<String>,
+        #[serde(default)]
         ipv6: bool,
+    },
+    /// Enable or disable per-application flow routing (`exclude` or `include` mode).
+    Apps {
+        #[serde(default)]
+        enabled: bool,
+        #[serde(default)]
+        mode: String,
+        #[serde(default)]
+        programs: Vec<String>,
+        #[serde(default)]
+        supervisor_pid: Option<u32>,
+    },
+    /// Enable or disable packet-level bypass rules (BitTorrent DPI, game UDP/TCP ports).
+    Bypass {
+        #[serde(default)]
+        torrent: bool,
+        #[serde(default)]
+        games: bool,
     },
     /// Replace the DNS policy: which upstream answers a name, and whose answers become routing.
     ///
@@ -177,12 +201,33 @@ async fn answer(
 ) -> String {
     match request {
         Request::Status => status(core, resolver),
-        Request::Routes { set, ipv6 } => match core {
-            Some(core) => match prefixes(&set) {
-                Err(problem) => refusal(&problem),
-                Ok(wanted) => {
+        Request::Routes {
+            set,
+            bypass,
+            protected,
+            server_priority,
+            ipv6,
+        } => match core {
+            Some(core) => match (
+                prefixes(&set),
+                prefixes(&bypass),
+                prefixes(&protected),
+                prefixes(&server_priority),
+            ) {
+                (Err(problem), _, _, _)
+                | (_, Err(problem), _, _)
+                | (_, _, Err(problem), _)
+                | (_, _, _, Err(problem)) => refusal(&problem),
+                (Ok(wanted), Ok(bypass_set), Ok(protected_set), Ok(priority_set)) => {
                     core.set_wants_ipv6(ipv6);
-                    match core.set_routes(&wanted) {
+                    let protected_vec: Vec<_> = protected_set.into_iter().collect();
+                    let priority_vec: Vec<_> = priority_set.into_iter().collect();
+                    match core.set_routes_with_policy(
+                        &wanted,
+                        &bypass_set,
+                        &protected_vec,
+                        &priority_vec,
+                    ) {
                         Err(problem) => refusal(&problem.to_string()),
                         Ok(change) => serde_json::json!({
                             "ok": true,
@@ -200,6 +245,39 @@ async fn answer(
             })
             .to_string(),
         },
+        Request::Apps {
+            enabled,
+            mode,
+            programs,
+            supervisor_pid,
+        } => {
+            let Some(parsed_mode) = crate::app_router::AppRoutingMode::parse(&mode) else {
+                return refusal(&format!(
+                    "`{mode}` is not an app routing mode; it is one of exclude, include"
+                ));
+            };
+            if let Some(core) = core {
+                core.set_app_routing(crate::app_router::AppRoutingConfig {
+                    enabled,
+                    mode: parsed_mode,
+                    programs: programs.clone(),
+                    supervisor_pid,
+                });
+            }
+            serde_json::json!({
+                "ok": true,
+                "enabled": enabled,
+                "mode": parsed_mode.as_str(),
+                "programs": programs,
+            })
+            .to_string()
+        }
+        Request::Bypass { torrent, games } => {
+            if let Some(core) = core {
+                core.set_bypass_flags(crate::bypass::BypassConfig { torrent, games });
+            }
+            serde_json::json!({ "ok": true, "torrent": torrent, "games": games }).to_string()
+        }
         Request::Dns { policy } => match resolver.install(policy).await {
             Err(problem) => refusal(&problem.to_string()),
             Ok(report) => {
@@ -445,10 +523,27 @@ fn status(core: Option<&Core>, resolver: &Resolver) -> String {
         None => "carried",
     };
 
+    let apps = match core {
+        Some(core) => {
+            let cfg = core.app_routing_config();
+            serde_json::json!({
+                "enabled": cfg.enabled,
+                "mode": cfg.mode.as_str(),
+                "programs": cfg.programs,
+            })
+        }
+        None => serde_json::json!({
+            "enabled": false,
+            "mode": "exclude",
+            "programs": Vec::<String>::new(),
+        }),
+    };
+
     serde_json::json!({
         "ok": true,
         "tunnel": state,
         "routes": routes,
+        "apps": apps,
         "traffic": {
             "out": { "packets": out_packets, "bytes": out_bytes },
             "back": { "packets": in_packets, "bytes": in_bytes },
@@ -584,22 +679,78 @@ mod tests {
             serde_json::from_str::<Request>(r#"{"command":"stop"}"#),
             Ok(Request::Stop)
         ));
-        let Ok(Request::Routes { set, ipv6 }) =
-            serde_json::from_str::<Request>(r#"{"command":"routes","set":["1.1.1.1/32"]}"#)
+        let Ok(Request::Routes {
+            set,
+            bypass,
+            protected,
+            server_priority,
+            ipv6,
+        }) = serde_json::from_str::<Request>(r#"{"command":"routes","set":["1.1.1.1/32"]}"#)
         else {
             panic!("routes did not read as itself");
         };
         assert_eq!(set, vec!["1.1.1.1/32"]);
+        assert!(bypass.is_empty());
+        assert!(protected.is_empty());
+        assert!(server_priority.is_empty());
         // Absent means no: carrying a family the application did not ask for is the one direction
         // a default must never take on its own.
         assert!(!ipv6);
 
-        let Ok(Request::Routes { ipv6, .. }) =
-            serde_json::from_str::<Request>(r#"{"command":"routes","set":[],"ipv6":true}"#)
+        let Ok(Request::Routes {
+            ipv6,
+            bypass,
+            protected,
+            server_priority,
+            ..
+        }) = serde_json::from_str::<Request>(
+            r#"{"command":"routes","set":[],"bypass":["5.5.5.0/24"],"protected":["9.9.9.9/32"],"server_priority":["10.20.30.0/24"],"ipv6":true}"#,
+        )
         else {
             panic!("routes did not read as itself");
         };
         assert!(ipv6);
+        assert_eq!(bypass, vec!["5.5.5.0/24"]);
+        assert_eq!(protected, vec!["9.9.9.9/32"]);
+        assert_eq!(server_priority, vec!["10.20.30.0/24"]);
+
+        let Ok(Request::Apps {
+            enabled,
+            mode,
+            programs,
+            supervisor_pid,
+        }) = serde_json::from_str::<Request>(
+            r#"{"command":"apps","enabled":true,"mode":"include","programs":["discord.exe"],"supervisor_pid":1234}"#,
+        )
+        else {
+            panic!("apps did not read as itself");
+        };
+        assert!(enabled);
+        assert_eq!(mode, "include");
+        assert_eq!(programs, vec!["discord.exe"]);
+        assert_eq!(supervisor_pid, Some(1234));
+
+        let Ok(Request::Apps {
+            enabled,
+            mode,
+            programs,
+            supervisor_pid,
+        }) = serde_json::from_str::<Request>(r#"{"command":"apps"}"#)
+        else {
+            panic!("default apps did not read as itself");
+        };
+        assert!(!enabled);
+        assert_eq!(mode, "");
+        assert!(programs.is_empty());
+        assert_eq!(supervisor_pid, None);
+
+        let Ok(Request::Bypass { torrent, games }) =
+            serde_json::from_str::<Request>(r#"{"command":"bypass","torrent":true,"games":false}"#)
+        else {
+            panic!("bypass did not read as itself");
+        };
+        assert!(torrent);
+        assert!(!games);
     }
 
     /// A request naming a command nobody implements is a refusal, not a panic and not a default.

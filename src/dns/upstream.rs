@@ -43,10 +43,13 @@ const DNS_PORT: u16 = 53;
 /// reply may claim its length is.
 const MAX_MESSAGE: usize = 65_535;
 
+/// UDP receive buffer size, large enough for EDNS0 DNSSEC / HTTPS / TXT answers without `WSAEMSGSIZE`.
+const UDP_BUFFER: usize = 4096;
+
 /// Bytes of header every message has.
 const HEADER_LEN: usize = 12;
 
-/// The truncation bit, in the second byte of the flags.
+/// The truncation bit, in the first byte of the flags (`message[2]`, RFC 1035 §4.1.1).
 const FLAG_TRUNCATED: u8 = 0x02;
 
 #[derive(Debug, thiserror::Error)]
@@ -113,8 +116,19 @@ impl Upstream {
                 Self::ask_plain(SocketAddr::new(*address, DNS_PORT), from, query).await?
             }
             Upstream::Doh(doh) => {
+                let started = std::time::Instant::now();
                 let client = doh.client_from(from)?;
-                Self::ask_doh(&client, &doh.url, query).await?
+                match Self::ask_doh(&client, &doh.url, query).await {
+                    Ok(ans) => ans,
+                    Err(UpstreamError::Request(err))
+                        if !err.is_timeout()
+                            && started.elapsed() + Duration::from_millis(1200) < QUERY_TIMEOUT =>
+                    {
+                        let fresh = doh.reset_client(from)?;
+                        Self::ask_doh(&fresh, &doh.url, query).await?
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         };
 
@@ -140,7 +154,7 @@ impl Upstream {
         socket.connect(target).await?;
         socket.send(query).await?;
 
-        let mut buffer = vec![0u8; 1500];
+        let mut buffer = vec![0u8; UDP_BUFFER];
         let read = match tokio::time::timeout(UDP_FIRST_TRY, socket.recv(&mut buffer)).await {
             Ok(received) => received?,
             Err(_) => {
@@ -249,6 +263,22 @@ impl Doh {
         // A handle on the same pool, not a second client.
         Ok(bound.client.clone())
     }
+
+    /// Unconditionally rebuild the pooled DoH client (e.g. after a dead/reset H2 socket).
+    fn reset_client(&self, from: Option<IpAddr>) -> Result<reqwest::Client, UpstreamError> {
+        let mut bound = self
+            .bound
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        bound.client = doh_client(&self.host, self.dialled, from).map_err(|source| {
+            UpstreamError::Client {
+                id: self.id.clone(),
+                source,
+            }
+        })?;
+        bound.from = from;
+        Ok(bound.client.clone())
+    }
 }
 
 /// The local address a socket to `target` is bound to: `from` when given, and otherwise the unbound
@@ -268,10 +298,18 @@ fn doh_client(
     dialled: SocketAddr,
     from: Option<IpAddr>,
 ) -> Result<reqwest::Client, reqwest::Error> {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
     reqwest::Client::builder()
         .resolve(host, dialled)
         .local_address(from)
         .https_only(true)
+        .tcp_nodelay(true)
+        .connect_timeout(Duration::from_millis(2000))
+        .pool_idle_timeout(Duration::from_secs(25))
+        .http2_keep_alive_interval(Duration::from_secs(10))
+        .http2_keep_alive_timeout(Duration::from_secs(4))
+        .http2_keep_alive_while_idle(false)
         .timeout(QUERY_TIMEOUT)
         .build()
 }
@@ -340,7 +378,7 @@ fn is_truncated(message: &[u8]) -> Result<bool, UpstreamError> {
     if message.len() < HEADER_LEN {
         return Err(UpstreamError::TooShort(message.len()));
     }
-    Ok(message[3] & FLAG_TRUNCATED != 0)
+    Ok(message[2] & FLAG_TRUNCATED != 0)
 }
 
 #[cfg(test)]
@@ -351,8 +389,8 @@ mod tests {
     fn message(id: u16, truncated: bool) -> Vec<u8> {
         let mut bytes = vec![0u8; HEADER_LEN];
         bytes[0..2].copy_from_slice(&id.to_be_bytes());
-        bytes[2] = 0x81;
-        bytes[3] = if truncated { FLAG_TRUNCATED } else { 0 };
+        bytes[2] = 0x81 | if truncated { FLAG_TRUNCATED } else { 0 };
+        bytes[3] = 0;
         bytes
     }
 
@@ -642,5 +680,28 @@ mod tests {
 
         let result = ask_fut.await;
         assert!(matches!(result, Err(UpstreamError::Timeout)));
+    }
+
+    #[tokio::test]
+    async fn nxdomain_and_servfail_do_not_trigger_tcp_fallback() {
+        let mut nxdomain = message(0x5511, false);
+        nxdomain[3] = 0x83; // RA=1, RCODE=3 (NXDOMAIN)
+        assert!(!is_truncated(&nxdomain).unwrap());
+
+        let mut servfail = message(0x5522, false);
+        servfail[3] = 0x82; // RA=1, RCODE=2 (SERVFAIL)
+        assert!(!is_truncated(&servfail).unwrap());
+
+        let mut tc_set = message(0x5533, true);
+        tc_set[3] = 0x80; // RA=1, RCODE=0, TC=1 in byte 2
+        assert!(is_truncated(&tc_set).unwrap());
+
+        // Stub answers UDP only (no TCP listener payload): if ask_plain wrongly treats NXDOMAIN
+        // as truncated, TCP fallback will fail instead of returning the UDP reply.
+        let target = stub(nxdomain.clone(), None).await;
+        let reply = Upstream::ask_plain(target, None, &message(0x5511, false))
+            .await
+            .unwrap();
+        assert_eq!(reply, nxdomain);
     }
 }

@@ -458,6 +458,24 @@ async fn cmd_up(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let (reader, writer) = core.adapter().start()?.split();
+    let writer = Arc::new(writer);
+
+    // The resolver exists whether or not it listens: the policy can be installed over the pipe
+    // before there is anywhere to answer, and installing it is what pins the routes to the
+    // resolvers that are reached through the tunnel. Created before the reader thread so
+    // first-packet app routing and DPI torrent auto-exclusion share the same owner table.
+    let resolver = Arc::new(dns::server::Resolver::new(
+        Arc::clone(core.leases()),
+        Arc::clone(&core) as Arc<dyn dns::server::RouteSink>,
+        options.dns_listen,
+    ));
+
+    let direct_handle = masqr::direct::spawn(
+        Arc::clone(&core),
+        Arc::clone(&resolver),
+        Arc::clone(&writer),
+        mtu,
+    );
 
     // Wintun signals readability through an event, so the read side is a blocking thread rather
     // than a task. The queue is where it meets the runtime — and it is not a plain channel: it is
@@ -465,13 +483,67 @@ async fn cmd_up(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     // See queue.rs; a FIFO here is what made a page of small requests wait behind a download.
     let to_tunnel = Arc::new(PacketQueue::new());
     let from_tun = Arc::clone(&to_tunnel);
+    let reader_core = Arc::clone(&core);
+    let reader_resolver = Arc::clone(&resolver);
     // Its ending is watched for, because the shutdown below has to know that this thread has left
     // the driver — not that it has been asked to.
     let (left, reader_left) = std::sync::mpsc::channel::<()>();
     std::thread::spawn(move || {
         while let Some(packet) = reader.recv() {
-            if !from_tun.push(packet) {
-                break;
+            let now = std::time::Instant::now();
+            let bypass_cfg = reader_core.bypass_flags();
+            if reader_core.is_global_mode() && (bypass_cfg.torrent || bypass_cfg.games)
+                && let Some(hit) = masqr::bypass::classify_outbound_packet(&packet, bypass_cfg)
+                && !reader_core.is_server_priority(hit.dst_ip)
+            {
+                let reason = match hit.kind {
+                    masqr::bypass::BypassKind::Torrent => "dpi:torrent",
+                    masqr::bypass::BypassKind::Game => "dpi:game",
+                };
+                if !reader_core.is_protected(hit.dst_ip)
+                    && reader_core.record_bypass_ip(hit.dst_ip, reason, now)
+                {
+                    masqr::info!(
+                        "bypass",
+                        "{} → direct ({reason}, port {})",
+                        hit.dst_ip,
+                        hit.dst_port
+                    );
+                }
+                let is_ipv6 = packet.first().is_some_and(|b| (b >> 4) == 6);
+                let owner = if hit.kind == masqr::bypass::BypassKind::Torrent {
+                    let found = reader_resolver.identify_local_owner(
+                        hit.is_tcp,
+                        is_ipv6,
+                        hit.src_port,
+                        now,
+                    );
+                    if let Some((_, ref prog)) = found
+                        && reader_resolver.add_dynamic_excluded_program(&prog.path, now)
+                    {
+                        masqr::notice!(
+                            "bypass",
+                            "auto-excluded torrent process: {} ({})",
+                            prog.name,
+                            prog.path
+                        );
+                    }
+                    found
+                } else {
+                    None
+                };
+                direct_handle.push_with_program(packet, owner.map(|(_, p)| p));
+                continue;
+            }
+            match reader_core.classify_flow(&packet, &reader_resolver, now) {
+                (masqr::app_router::FlowAction::Direct, program) => {
+                    direct_handle.push_with_program(packet, program);
+                }
+                (masqr::app_router::FlowAction::Tunnel, _) => {
+                    if !from_tun.push(packet) {
+                        break;
+                    }
+                }
             }
         }
         // Said explicitly, because the consumer is otherwise waiting on a queue that will never
@@ -480,15 +552,6 @@ async fn cmd_up(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
         drop(reader);
         let _ = left.send(());
     });
-
-    // The resolver exists whether or not it listens: the policy can be installed over the pipe
-    // before there is anywhere to answer, and installing it is what pins the routes to the
-    // resolvers that are reached through the tunnel.
-    let resolver = Arc::new(dns::server::Resolver::new(
-        Arc::clone(core.leases()),
-        Arc::clone(&core) as Arc<dyn dns::server::RouteSink>,
-        options.dns_listen,
-    ));
 
     let mut serving = tokio::spawn(control::serve(
         Arc::clone(&core),
@@ -526,7 +589,7 @@ async fn cmd_up(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     let line = masqr::link::watch(Arc::clone(&core));
 
     let mut phase = core.phase.subscribe();
-    let engine = engine::run(&enrolment, &to_tunnel, &writer, &core);
+    let engine = engine::run(&enrolment, &to_tunnel, &writer, &core, &resolver);
     tokio::pin!(engine);
 
     let mut ticker = tokio::time::interval(REPORT_EVERY);
@@ -568,6 +631,7 @@ async fn cmd_up(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     // point at a resolver that has stopped answering, it has no name resolution at all. Calling it
     // having claimed nothing is what makes this one line rather than a flag to keep in step.
     masqr::names::release();
+    core.clear_direct_routes();
     // The session total, said once and at every level: it is the last thing this core has to say
     // about what it carried, and the per-tick line above it is deliberately not.
     println!("traffic   {}", traffic(&core.counters));

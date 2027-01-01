@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use crate::queue::PacketQueue;
 
 use crate::core::{Core, Ipv6Support, PathReading, Phase};
+use crate::dns::server::Resolver;
 use crate::probe;
 use crate::tg_nat64::{self, TgNat64};
 use crate::transport::carrier::{self, Carrier, Plan};
@@ -46,8 +47,21 @@ pub const BACKOFF: [Duration; 5] = [
 /// touches neither the adapter nor a single route, so a false alarm on a congested line is almost
 /// free — while a real failure gone unnoticed costs the person everything they were doing. A ping
 /// frame every five seconds is a few bytes a second next to the traffic it protects.
-const PING_EVERY: Duration = Duration::from_secs(5);
-const PING_TIMEOUT: Duration = Duration::from_secs(5);
+const PING_EVERY: Duration = Duration::from_secs(10);
+const PING_TIMEOUT_FLOOR: Duration = Duration::from_secs(8);
+const PING_TIMEOUT_CEILING: Duration = Duration::from_secs(15);
+const NET_CHANGE_PROBE_FLOOR: Duration = Duration::from_millis(4000);
+const NET_CHANGE_PROBE_CEILING: Duration = Duration::from_secs(8);
+const HANDOVER_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
+const ICMP_WAKE_ID: u16 = 0x5a4e;
+
+fn net_change_probe_timeout(srtt: Duration) -> Duration {
+    (srtt * 8).clamp(NET_CHANGE_PROBE_FLOOR, NET_CHANGE_PROBE_CEILING)
+}
+
+fn periodic_probe_timeout(srtt: Duration) -> Duration {
+    (srtt * 12).clamp(PING_TIMEOUT_FLOOR, PING_TIMEOUT_CEILING)
+}
 
 /// How long the line is given to settle before the endpoint is asked about it.
 ///
@@ -62,7 +76,7 @@ const SETTLING: Duration = Duration::from_millis(300);
 /// Without this an attempt made while the link is gone waits out the operating system's own
 /// connect timeout, and the backoff schedule stops meaning anything: the engine would be stuck in
 /// a single attempt for far longer than the schedule says it ever waits.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// What a tunnel killed on volume looks like: it opened, carried a little, and stopped answering.
 ///
@@ -88,7 +102,7 @@ fn cut_short_life(lived: Duration, carried: u64) -> bool {
 /// frame size decides how it is cut up on the way out. Large enough that a busy tunnel stops
 /// paying a system call per packet, small enough that the first packet of a run never waits on
 /// the thirty-second.
-const BATCH: usize = 32;
+const BATCH: usize = 64;
 
 /// How often a tunnel over HTTP/2 looks at whether HTTP/3 may be tried again.
 ///
@@ -102,6 +116,13 @@ enum Stopped {
     Failed(String),
     /// HTTP/3 opened beside the HTTP/2 tunnel that was carrying, and is to carry from here on.
     Upgraded(Box<(Tunnel, Stages)>),
+    /// A fresh tunnel opened in parallel during a network handover (make-before-break).
+    Handover(Box<(Tunnel, Stages)>),
+}
+
+enum AnsweringStop {
+    Failed(String),
+    Handover(Box<(Tunnel, Stages)>),
 }
 
 /// Carry packets for as long as the caller keeps this running.
@@ -114,18 +135,21 @@ pub async fn run(
     from_tun: &PacketQueue,
     to_tun: &Writer,
     core: &Core,
+    _resolver: &Resolver,
 ) -> Infallible {
     let mut failures = 0usize;
     // How many tunnels in a row died having carried almost nothing.
     let mut cut_short = 0usize;
     // A tunnel already open when the one before it stopped: HTTP/3, opened while HTTP/2 carried.
     let mut handed: Option<Box<(Tunnel, Stages)>> = None;
+    let mut handed_is_upgrade = false;
     let mut endpoint_line = EndpointLine::new(core, &enrolment.current());
     let mut last_tg_nat64 = false;
     loop {
         let identity = enrolment.current();
         endpoint_line.refresh(core, &identity);
-        let upgraded = handed.is_some();
+        let upgraded = handed.is_some() && handed_is_upgrade;
+        handed_is_upgrade = false;
         let opening = match handed.take() {
             Some(opened) => Ok(Ok(*opened)),
             None => {
@@ -208,6 +232,17 @@ pub async fn run(
                             "HTTP/3 opened beside the HTTP/2 tunnel; carrying over it from here on"
                         );
                         handed = Some(next);
+                        handed_is_upgrade = true;
+                        continue;
+                    }
+                    Stopped::Handover(next) => {
+                        notice!(
+                            "tunnel",
+                            "fresh tunnel opened during network handover; swapping without drop"
+                        );
+                        failures = 0;
+                        handed = Some(next);
+                        handed_is_upgrade = false;
                         continue;
                     }
                     Stopped::Failed(why) => why,
@@ -330,36 +365,67 @@ async fn pump(
         .link_stats()
         .map(|stats| (stats.datagrams_in, core.counters.back.read().0));
 
+    let (wake_tx, mut wake_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+    let inside_v4 = identity.assigned_v4.parse::<Ipv4Addr>().ok();
+    let wake_dst = if identity.access_token.contains('.') {
+        Ipv4Addr::new(100, 64, 0, 1)
+    } else {
+        Ipv4Addr::new(1, 1, 1, 1)
+    };
+
     let outward = async {
         let mut batch: Vec<Vec<u8>> = Vec::with_capacity(BATCH);
-        while from_tun.pop_batch(&mut batch, BATCH).await {
-            let now = std::time::Instant::now();
-            let mut last_touched = None;
-            for packet in &batch {
-                core.counters.out.record(packet.len());
-                // An address carrying traffic must not have its route expire underneath it: the
-                // next packet would leave by another interface with another source address, and
-                // the connection would be dead. Consecutive packets in a batch to the same
-                // destination share one touch.
-                if let Some(destination) = destination(packet)
-                    && last_touched != Some(destination)
-                {
-                    core.leases().touch(destination, now);
-                    last_touched = Some(destination);
-                }
-            }
-            if let Some(ref nat) = tg_nat64 {
-                let mut guard = nat.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                for packet in &mut batch {
-                    if let Some(translated) = guard.translate_v4_to_v6(packet) {
-                        *packet = translated;
+        let mut wake_open = true;
+        loop {
+            tokio::select! {
+                biased;
+                maybe_wake = wake_rx.recv(), if wake_open => {
+                    match maybe_wake {
+                        Some(pkt) => {
+                            let mut single = vec![pkt];
+                            sender
+                                .send(&mut single)
+                                .await
+                                .map_err(|e| format!("sending wake probe: {e}"))?;
+                        }
+                        None => wake_open = false,
                     }
                 }
+                has_batch = from_tun.pop_batch(&mut batch, BATCH) => {
+                    if !has_batch {
+                        break;
+                    }
+                    let now = std::time::Instant::now();
+                    let mut last_touched = None;
+                    for packet in &batch {
+                        core.counters.out.record(packet.len());
+                        // An address carrying traffic must not have its route expire underneath it: the
+                        // next packet would leave by another interface with another source address, and
+                        // the connection would be dead. Consecutive packets in a batch to the same
+                        // destination share one touch.
+                        if let Some(destination) = destination(packet)
+                            && last_touched != Some(destination)
+                        {
+                            core.leases().touch(destination, now);
+                            last_touched = Some(destination);
+                        }
+                    }
+                    if let Some(ref nat) = tg_nat64 {
+                        let mut guard = nat
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        for packet in &mut batch {
+                            if let Some(translated) = guard.translate_v4_to_v6(packet) {
+                                *packet = translated;
+                            }
+                        }
+                    }
+                    sender
+                        .send(&mut batch)
+                        .await
+                        .map_err(|e| format!("sending into the tunnel: {e}"))?;
+                }
             }
-            sender
-                .send(&mut batch)
-                .await
-                .map_err(|e| format!("sending into the tunnel: {e}"))?;
         }
         // The thread reading the adapter has ended, which is a different kind of failure from
         // every other one here: another tunnel would be opened to carry packets that nothing is
@@ -380,7 +446,9 @@ async fn pump(
                 return Err::<Infallible, String>("the endpoint closed the tunnel".to_string());
             };
             let translated = if let Some(ref nat) = tg_nat64 {
-                let mut guard = nat.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut guard = nat
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 guard.translate_v6_to_v4(&packet)
             } else {
                 None
@@ -394,6 +462,14 @@ async fn pump(
     };
 
     let answering = async {
+        let mut after_net_change = false;
+        let mut wake_seq = 0u16;
+        let mut srtt = health
+            .link_stats()
+            .map(|s| s.rtt)
+            .filter(|r| !r.is_zero())
+            .unwrap_or(Duration::from_millis(80));
+        let mut last_back_pkts = core.counters.back.read().0;
         loop {
             // Either the interval came round, or the line under the tunnel moved and there is no
             // reason to sit out the rest of it — a connection left hanging by an interface that
@@ -403,21 +479,75 @@ async fn pump(
             tokio::select! {
                 _ = tokio::time::sleep(PING_EVERY) => {}
                 _ = core.line_change() => {
-                    let moved = endpoint_line.moved();
-                    if moved {
-                        carrier::unpark();
-                    }
+                    let moved_before = endpoint_line.moved();
                     tokio::time::sleep(SETTLING).await;
-                    if moved && let Ok(true) = health.rebind() {
-                        info!("tunnel", "rebound QUIC socket after interface change");
+                    let moved = moved_before || endpoint_line.moved();
+                    if moved {
+                        core.refresh_direct_routes();
+                        carrier::unpark();
+                        if let Ok(true) = health.rebind() {
+                            info!("tunnel", "rebound QUIC socket after interface change");
+                        }
+                        if carrying == Carrier::H3
+                            && let Some(src_v4) = inside_v4
+                        {
+                            wake_seq = wake_seq.wrapping_add(1).max(1);
+                            let _ = wake_tx.try_send(build_ipv4_icmp_wake(src_v4, wake_dst, wake_seq));
+                        }
+                        after_net_change = true;
                     }
                 }
             }
-            match tokio::time::timeout(PING_TIMEOUT, health.probe()).await {
+            let cur_back_pkts = core.counters.back.read().0;
+            let inbound_flowing = cur_back_pkts > last_back_pkts;
+            last_back_pkts = cur_back_pkts;
+
+            if carrying == Carrier::H3
+                && !after_net_change
+                && !inbound_flowing
+                && let Some(src_v4) = inside_v4
+            {
+                wake_seq = wake_seq.wrapping_add(1).max(1);
+                let _ = wake_tx.try_send(build_ipv4_icmp_wake(src_v4, wake_dst, wake_seq));
+            }
+
+            let probe_timeout = if after_net_change {
+                net_change_probe_timeout(srtt)
+            } else {
+                periodic_probe_timeout(srtt)
+            };
+            let h2_rx_before = core.counters.back.read().0;
+            let probe_res = if after_net_change && carrying == Carrier::H3 {
+                let half = probe_timeout / 2;
+                match tokio::time::timeout(half, health.probe()).await {
+                    Ok(done) => Ok(done),
+                    Err(_) => {
+                        if let Some(src_v4) = inside_v4 {
+                            wake_seq = wake_seq.wrapping_add(1).max(1);
+                            let _ =
+                                wake_tx.try_send(build_ipv4_icmp_wake(src_v4, wake_dst, wake_seq));
+                        }
+                        tokio::time::timeout(probe_timeout.saturating_sub(half), health.probe())
+                            .await
+                    }
+                }
+            } else {
+                tokio::time::timeout(probe_timeout, health.probe()).await
+            };
+            let need_handover = match probe_res {
                 // The answer carries a round trip on the tunnel itself, and it is what the queue in
                 // front of the tunnel works its delay target to — a measurement of this link rather
                 // than a constant chosen against somebody else's.
                 Ok(Ok(round_trip)) => {
+                    let sample = health
+                        .link_stats()
+                        .map(|s| s.rtt)
+                        .filter(|r| !r.is_zero())
+                        .unwrap_or(round_trip);
+                    srtt = ((srtt * 3 + sample) / 4)
+                        .clamp(Duration::from_millis(10), Duration::from_secs(2));
+                    let pmtu_ok = !after_net_change || health.path_fits_packet();
+                    after_net_change = false;
                     from_tun.observe_rtt(round_trip);
                     if let (Some((datagrams, read)), Some(stats)) = (baseline, health.link_stats())
                     {
@@ -430,18 +560,49 @@ async fn pump(
                             read: core.counters.back.read().0.saturating_sub(read),
                         }));
                     }
+                    if !pmtu_ok {
+                        Some("path MTU shrank after interface change".to_string())
+                    } else {
+                        None
+                    }
                 }
                 Ok(Err(problem)) => {
-                    return Err::<Infallible, String>(format!(
-                        "the endpoint stopped answering: {problem}"
-                    ));
+                    let msg = format!("the endpoint stopped answering: {problem}");
+                    if after_net_change {
+                        Some(msg)
+                    } else {
+                        return AnsweringStop::Failed(msg);
+                    }
                 }
                 Err(_) => {
-                    return Err::<Infallible, String>(format!(
-                        "the endpoint did not answer within {} s",
-                        PING_TIMEOUT.as_secs()
-                    ));
+                    let rx_now = core.counters.back.read().0;
+                    if !after_net_change && carrying == Carrier::H2 && rx_now > h2_rx_before {
+                        last_back_pkts = rx_now;
+                        continue;
+                    }
+                    let msg = format!(
+                        "the endpoint did not answer within {} ms",
+                        probe_timeout.as_millis()
+                    );
+                    if after_net_change {
+                        Some(msg)
+                    } else {
+                        return AnsweringStop::Failed(msg);
+                    }
                 }
+            };
+            if let Some(reason) = need_handover {
+                info!(
+                    "tunnel",
+                    "attempting make-before-break handover after network change ({reason})"
+                );
+                if let Ok(Ok(opened)) =
+                    tokio::time::timeout(HANDOVER_CONNECT_TIMEOUT, transport::connect(identity))
+                        .await
+                {
+                    return AnsweringStop::Handover(Box::new(opened));
+                }
+                return AnsweringStop::Failed(reason);
             }
         }
     };
@@ -486,10 +647,38 @@ async fn pump(
     tokio::select! {
         stopped = outward => Stopped::Failed(stopped.unwrap_err()),
         stopped = inward => Stopped::Failed(stopped.unwrap_err()),
-        stopped = answering => Stopped::Failed(stopped.unwrap_err()),
+        stopped = answering => match stopped {
+            AnsweringStop::Failed(reason) => Stopped::Failed(reason),
+            AnsweringStop::Handover(opened) => Stopped::Handover(opened),
+        },
         stopped = asked => Stopped::Failed(stopped.unwrap_err()),
         opened = upgrading => Stopped::Upgraded(opened),
     }
+}
+
+fn build_ipv4_icmp_wake(src: Ipv4Addr, dst: Ipv4Addr, seq: u16) -> Vec<u8> {
+    let mut pkt = vec![0u8; 28];
+    pkt[0] = 0x45;
+    pkt[2..4].copy_from_slice(&28u16.to_be_bytes());
+    pkt[6..8].copy_from_slice(&[0x40, 0x00]);
+    pkt[8] = 64;
+    pkt[9] = 1;
+    pkt[12..16].copy_from_slice(&src.octets());
+    pkt[16..20].copy_from_slice(&dst.octets());
+    let ip_csum = crate::ip::ipv4_checksum(&pkt[..20]);
+    pkt[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+    pkt[20] = 8; // Echo Request
+    pkt[24..26].copy_from_slice(&ICMP_WAKE_ID.to_be_bytes());
+    pkt[26..28].copy_from_slice(&seq.to_be_bytes());
+    let mut sum = 0u32;
+    for pair in pkt[20..].chunks_exact(2) {
+        sum += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    pkt[22..24].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+    pkt
 }
 
 /// Where this machine reaches the HTTP/3 endpoint from, and whether that has moved.
@@ -508,15 +697,18 @@ struct EndpointLine {
 }
 
 fn parse_endpoint_ip(raw: &str) -> Option<std::net::IpAddr> {
-    raw.parse::<std::net::IpAddr>()
-        .ok()
-        .or_else(|| raw.parse::<std::net::SocketAddr>().ok().map(|addr| addr.ip()))
+    raw.parse::<std::net::IpAddr>().ok().or_else(|| {
+        raw.parse::<std::net::SocketAddr>()
+            .ok()
+            .map(|addr| addr.ip())
+    })
 }
 
 impl EndpointLine {
     fn new(core: &Core, identity: &Identity) -> Self {
         let ours = core.adapter().luid();
         let endpoint = parse_endpoint_ip(identity.endpoint_h3_v4());
+        core.set_pinned_endpoint(endpoint);
         Self {
             ours,
             endpoint,
@@ -530,6 +722,7 @@ impl EndpointLine {
             self.endpoint = endpoint;
             self.ours = core.adapter().luid();
             self.from = endpoint.and_then(|to| crate::tun::outside::source_for(self.ours, to));
+            core.set_pinned_endpoint(endpoint);
         }
     }
 
@@ -595,7 +788,14 @@ async fn replace_device(enrolment: &Enrolment, core: &Core, status: http::Status
             );
             core.stop();
         }
-        Ok(Err(_)) => {
+        Ok(Err(crate::warp::enrolment::Refused::ExternalRefreshRequired)) => {
+            notice!(
+                "warp",
+                "external lease refused ({status}); host refresh required — stopping"
+            );
+            core.stop();
+        }
+        Ok(Err(crate::warp::enrolment::Refused::TooSoon)) => {
             // Refused again inside the interval. This refusal is about something else, and
             // registering a second device would answer none of it.
             warn!(
@@ -668,5 +868,62 @@ mod tests {
         assert_eq!(destination(&[0x45, 0x00]), None);
         assert_eq!(destination(&[0x60u8; 20]), None);
         assert_eq!(destination(&[0x25u8; 40]), None);
+    }
+
+    #[test]
+    fn adaptive_watchdog_timeouts_scale_with_rtt() {
+        assert_eq!(
+            net_change_probe_timeout(Duration::from_millis(50)),
+            Duration::from_millis(4000)
+        );
+        assert_eq!(
+            net_change_probe_timeout(Duration::from_millis(750)),
+            Duration::from_secs(6)
+        );
+        assert_eq!(
+            net_change_probe_timeout(Duration::from_secs(3)),
+            Duration::from_secs(8)
+        );
+
+        assert_eq!(
+            periodic_probe_timeout(Duration::from_millis(100)),
+            Duration::from_secs(8)
+        );
+        assert_eq!(
+            periodic_probe_timeout(Duration::from_secs(1)),
+            Duration::from_secs(12)
+        );
+        assert_eq!(
+            periodic_probe_timeout(Duration::from_secs(5)),
+            Duration::from_secs(15)
+        );
+    }
+
+    #[test]
+    fn icmp_wake_packet_targets_given_dst_with_valid_checksums() {
+        for dst in [Ipv4Addr::new(100, 64, 0, 1), Ipv4Addr::new(1, 1, 1, 1)] {
+            let src = Ipv4Addr::new(100, 64, 0, 10);
+            let pkt = build_ipv4_icmp_wake(src, dst, 7);
+            assert_eq!(pkt.len(), 28);
+            assert_eq!(&pkt[12..16], &src.octets());
+            assert_eq!(&pkt[16..20], &dst.octets());
+            assert_eq!(pkt[20], 8);
+            assert_eq!(u16::from_be_bytes([pkt[26], pkt[27]]), 7);
+
+            let ip_sum = u16::from_be_bytes([pkt[10], pkt[11]]);
+            let mut hdr = pkt[..20].to_vec();
+            hdr[10] = 0;
+            hdr[11] = 0;
+            assert_eq!(crate::ip::ipv4_checksum(&hdr), ip_sum);
+
+            let mut sum = 0u32;
+            for pair in pkt[20..].chunks_exact(2) {
+                sum += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
+            }
+            while (sum >> 16) != 0 {
+                sum = (sum & 0xffff) + (sum >> 16);
+            }
+            assert_eq!(sum as u16, 0xffff);
+        }
     }
 }

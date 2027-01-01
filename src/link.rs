@@ -80,7 +80,7 @@ pub fn watch(core: Arc<Core>) -> Option<Watch> {
             std::ptr::from_ref(watched.as_ref()).cast::<c_void>(),
             // No initial notification: it says what the machine looks like now, and this is only
             // interested in it changing.
-            false,
+            0,
             &mut handle,
         )
     };
@@ -234,7 +234,7 @@ mod tests {
                 AF_UNSPEC,
                 Some(counted),
                 std::ptr::from_ref(&SEEN).cast::<c_void>(),
-                true,
+                1,
                 &mut handle,
             )
         };

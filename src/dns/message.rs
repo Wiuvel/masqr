@@ -65,6 +65,8 @@ pub struct Query {
     pub name: String,
     pub qtype: u16,
     pub qclass: u16,
+    /// Byte offset immediately following the first question (QTYPE + QCLASS).
+    pub question_end: usize,
 }
 
 /// One address a reply carries, and how long it may be believed.
@@ -101,6 +103,7 @@ pub fn read_query(message: &[u8]) -> Result<Query, MessageError> {
         name,
         qtype,
         qclass,
+        question_end: after + 4,
     })
 }
 

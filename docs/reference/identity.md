@@ -10,7 +10,7 @@
 | Field | Required | Description |
 | :--- | :--- | :--- |
 | `device_id` | Yes | Device identifier presented to the endpoint or stored for telemetry. |
-| `access_token` | Yes | Bearer credential or custom MASQUE session token. For leased MASQUE servers (`x-rvn-lease`), carries the signed lease payload when connecting. |
+| `access_token` | Yes | Bearer credential or custom MASQUE session token. For leased MASQUE servers (`x-masque-lease`), carries the signed lease payload when connecting. |
 | `license` | No | `""` for standard WARP, or `"masque"` (`"multi-plus"`) for custom MASQUE servers. |
 | `private_key_sec1` | Yes | PEM-encoded EC P-256 private key (SEC1 / PKCS#8). Used for TLS mutual auth / QUIC keypair setup with the MASQUE endpoint. |
 | `endpoint_public_key_pem` | Yes | PEM-encoded EC P-256 public key of the endpoint (custom MASQUE server or Cloudflare WARP pin). |

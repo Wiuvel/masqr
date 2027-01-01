@@ -22,4 +22,4 @@
 - **Routes live on the adapter, not the socket**: `Wintun` stays up across tunnel reconnects (`engine::run`), so no packet leaks outside the tunnel during transient drops or carrier switches.
 - **Non-blocking dual pump**: adapter reads feed a prioritized `PacketQueue`; upstream writes and downstream reads run concurrently so neither direction stalls the other.
 - **Carrier resilience (`auto`)**: prefers HTTP/3 (`quic.rs`) for UDP datagram encapsulation. Repeated short-lived H3 failures park H3 temporarily and fall back to HTTP/2 TCP capsules (`h2` + `tcp.rs`), while periodically probing H3 upgrades every 30 seconds (`UPGRADE_EVERY`).
-- **Dual Identity Support**: handles both Cloudflare WARP consumer tokens and custom MASQUE lease identities (`x-rvn-lease` header + P-256 SEC1 identity key), supporting arbitrary `ip:port` endpoints as well as bare IPv4/IPv6 addresses.
+- **Dual Identity Support**: handles both Cloudflare WARP consumer tokens and custom MASQUE lease identities (`x-masque-lease` header + P-256 SEC1 identity key), supporting arbitrary `ip:port` endpoints as well as bare IPv4/IPv6 addresses.

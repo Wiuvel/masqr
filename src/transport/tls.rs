@@ -73,6 +73,7 @@ pub fn client_config(
     let (cert_der, key_der) = client_certificate(identity)?;
     let expected = expected_endpoint_spki(identity)?;
 
+    #[allow(deprecated)]
     let mut config = rustls::ClientConfig::builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(PinnedKeyVerifier { expected }))

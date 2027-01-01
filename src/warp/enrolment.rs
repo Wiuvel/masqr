@@ -38,6 +38,8 @@ pub enum EnrolmentError {
 pub enum Refused {
     /// One happened recently enough that this refusal is probably about the same thing.
     TooSoon,
+    /// Identity is managed externally (multi-plus / custom MASQUE lease); host must refresh it.
+    ExternalRefreshRequired,
 }
 
 /// The device this core presents, and the file it is kept in.
@@ -111,18 +113,21 @@ impl Enrolment {
         }
 
         // For custom MASQUE (non-Cloudflare) identities managed externally, reload from disk
-        // rather than calling Cloudflare's anonymous registration endpoint.
+        // only when the file actually changed; otherwise signal the host to refresh the lease.
         let current = self.read().clone();
         if matches!(current.license.as_str(), "masque" | "multi-plus")
             || current.access_token.contains('.')
         {
-            if let Some(reloaded) = Identity::load(&self.path)? {
+            if let Some(reloaded) = Identity::load(&self.path)?
+                && (reloaded.access_token != current.access_token
+                    || reloaded.private_key_sec1 != current.private_key_sec1)
+            {
                 let reloaded = Arc::new(reloaded);
                 *self.write() = Arc::clone(&reloaded);
                 *self.locked_last() = Some(now);
                 return Ok(Ok(reloaded));
             }
-            return Ok(Err(Refused::TooSoon));
+            return Ok(Err(Refused::ExternalRefreshRequired));
         }
 
         let identity = register().await?;
@@ -262,6 +267,46 @@ mod tests {
             .expect("reload should report address changes");
         assert!(!same_addresses);
         assert_eq!(reloaded_moved.assigned_v4, "172.16.0.99");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn external_identity_refresh_signals_host_unless_disk_changed() {
+        let directory = std::env::temp_dir().join("masqr-enrolment-external-test");
+        std::fs::create_dir_all(&directory).expect("a temporary directory");
+        let path = directory.join("multi-identity.json");
+        let _ = std::fs::remove_file(&path);
+
+        let mut ext = sample();
+        ext.license = "multi-plus".into();
+        ext.access_token = "claims.signature".into();
+        ext.save(&path).expect("write external identity");
+
+        let enrolment = Enrolment {
+            path: path.clone(),
+            current: RwLock::new(Arc::new(ext)),
+            last: Mutex::new(None),
+        };
+
+        let same = enrolment
+            .refresh(Instant::now())
+            .await
+            .expect("refresh should inspect disk without network");
+        assert_eq!(same.err(), Some(Refused::ExternalRefreshRequired));
+
+        let mut renewed = sample();
+        renewed.license = "multi-plus".into();
+        renewed.access_token = "new-claims.new-signature".into();
+        renewed.save(&path).expect("write renewed external identity");
+
+        let changed = enrolment
+            .refresh(Instant::now())
+            .await
+            .expect("refresh should adopt updated external identity");
+        assert_eq!(
+            changed.unwrap().access_token,
+            "new-claims.new-signature"
+        );
         let _ = std::fs::remove_file(&path);
     }
 

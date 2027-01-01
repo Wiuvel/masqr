@@ -82,11 +82,40 @@ pub trait RouteSink: Send + Sync {
     /// for an upstream the policy says is asked directly. `None` when the line has no route to it,
     /// and the query then goes wherever the routing table sends it.
     fn line_source(&self, destination: IpAddr) -> Option<IpAddr>;
+
+    /// Whether the tunnel currently carries IPv6 routes. When false, AAAA queries for
+    /// tunnel-routed domains are answered with empty NOERROR so clients do not leak or stall
+    /// on unrouted IPv6 (e.g. Teredo / blackholed ISP IPv6).
+    fn carries_ipv6(&self) -> bool {
+        true
+    }
+
+    /// True when the tunnel is in full L3 global mode (`0.0.0.0/1` + `128.0.0.0/1`).
+    fn is_global_mode(&self) -> bool {
+        false
+    }
+
+    /// Record addresses resolved by a direct (`route: false`) DNS rule for physical bypass.
+    fn record_bypass_addresses(&self, _name: &str, _addrs: &[IpAddr]) {}
+
+    /// Record addresses resolved by an authoritative priority (`route: true && priority: true`) rule.
+    fn record_server_priority_addresses(&self, _name: &str, _addrs: &[IpAddr]) {}
+
+    /// Remove addresses from dynamic bypass (when an authoritative priority rule matches them).
+    fn evict_bypass_addresses(&self, _addrs: &[IpAddr]) {}
+
+    /// Expire dynamic bypass leases.
+    fn expire_bypass_leases(&self, _now: Instant) {}
+
+    /// Update the set of direct-DNS resolver IPs that must be pinned outside the tunnel in global mode.
+    fn set_direct_resolvers(&self, _addrs: Vec<IpAddr>) {}
 }
+
+const DYNAMIC_EXCLUDE_TTL: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// The resolver, its policy, and what it has learned.
 pub struct Resolver {
-    installed: RwLock<Option<Installed>>,
+    installed: RwLock<Option<Arc<Installed>>>,
     leases: Arc<Leases>,
     sink: Arc<dyn RouteSink>,
     stats: Stats,
@@ -111,6 +140,8 @@ pub struct Resolver {
     /// as the policy stands. Measured on a real machine: every ordinary name took four seconds and
     /// then no answer, which from a browser is indistinguishable from having no DNS at all.
     listen: Option<SocketAddr>,
+    /// Processes auto-excluded via packet DPI (e.g. BitTorrent), lowercase full path → expiry.
+    dynamic_excluded_programs: std::sync::Mutex<std::collections::HashMap<String, Instant>>,
 }
 
 impl Resolver {
@@ -130,7 +161,46 @@ impl Resolver {
             watching: std::sync::Mutex::new(None),
             watched: std::sync::atomic::AtomicBool::new(false),
             listen,
+            dynamic_excluded_programs: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
+    }
+
+    /// Identify the PID and executable owning an outbound TCP/UDP source port (including Wintun).
+    pub fn identify_local_owner(
+        &self,
+        is_tcp: bool,
+        is_ipv6: bool,
+        src_port: u16,
+        now: Instant,
+    ) -> Option<(u32, Arc<super::asker::Program>)> {
+        self.askers.owner_of_local_port(is_tcp, is_ipv6, src_port, now)
+    }
+
+    /// Identify the local executable owning an outbound TCP/UDP source port (including Wintun).
+    pub fn identify_local_program(
+        &self,
+        is_tcp: bool,
+        src_port: u16,
+        now: Instant,
+    ) -> Option<Arc<super::asker::Program>> {
+        self.askers.of_local_port(is_tcp, src_port, now)
+    }
+
+    /// Add (or refresh) a dynamically excluded executable path with a 10-minute sliding TTL.
+    /// Returns `true` when the program is newly added.
+    pub fn add_dynamic_excluded_program(&self, path: &str, now: Instant) -> bool {
+        let key = path.to_ascii_lowercase();
+        let expiry = now + DYNAMIC_EXCLUDE_TTL;
+        let mut map = held(&self.dynamic_excluded_programs);
+        let is_new = map.get(&key).is_none_or(|&exp| exp <= now);
+        map.insert(key, expiry);
+        is_new
+    }
+
+    pub fn is_dynamically_excluded(&self, path: &str, now: Instant) -> bool {
+        let key = path.to_ascii_lowercase();
+        let map = held(&self.dynamic_excluded_programs);
+        map.get(&key).is_some_and(|&exp| exp > now)
     }
 
     /// Wait for one name to be asked of this resolver.
@@ -210,7 +280,22 @@ impl Resolver {
             report.resolvers,
             report.tunnelled
         );
-        *self.installed.write().await = Some(Installed { policy, upstreams });
+        *self.installed.write().await = Some(Arc::new(Installed { policy, upstreams }));
+        // Pin direct resolvers off the tunnel before the first query in global L3 mode.
+        let direct_resolvers: Vec<IpAddr> = self
+            .installed
+            .read()
+            .await
+            .as_ref()
+            .map(|inst| {
+                inst.policy
+                    .resolvers()
+                    .filter(|r| r.via == Via::Direct)
+                    .map(|r| r.address)
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.sink.set_direct_resolvers(direct_resolvers);
         // The resolvers reached through the tunnel have to be routed there before the first query
         // needs one, or that query goes out over the line and answers from the wrong side.
         self.sink.routes_changed();
@@ -276,13 +361,16 @@ impl Resolver {
             name: &p.name,
         });
 
-        let (outcome, route, resolver, rule) = {
-            let guard = self.installed.read().await;
+        let (outcome, route, priority, rule_has_programs, was_dyn_excluded, resolver, rule) = {
+            let installed = {
+                let guard = self.installed.read().await;
+                guard.as_ref().map(Arc::clone)
+            };
             // Every way out of this block is a reply. A query dropped instead leaves whoever asked
             // waiting out its own timeout with nowhere else to go, because this is the only
             // resolver the machine has — and the window with no policy in place is not
             // hypothetical: the listener is bound before the application has installed one.
-            let Some(installed) = guard.as_ref() else {
+            let Some(installed) = installed else {
                 self.stats.failed.fetch_add(1, Ordering::Relaxed);
                 warn!(
                     "dns",
@@ -292,11 +380,45 @@ impl Resolver {
                 );
                 return failure_reply(query);
             };
-            let Some(decision) = installed.policy.decide(&asked.name, asker) else {
+            let Some(mut decision) = installed.policy.decide(&asked.name, asker) else {
                 self.stats.failed.fetch_add(1, Ordering::Relaxed);
                 warn!("dns", "the policy decides nothing about {}", asked.name);
                 return failure_reply(query);
             };
+            // Dynamically excluded programs (e.g. BitTorrent detected by DPI) resolve direct
+            // and bypass the tunnel unless an authoritative server priority rule matched.
+            let mut was_dyn_excluded = false;
+            if !decision.priority
+                && let Some(ref prog) = program
+                && self.is_dynamically_excluded(&prog.path, started)
+                && let Some(direct) = installed
+                    .policy
+                    .resolvers()
+                    .find(|r| r.via == Via::Direct && r.id == "home")
+                    .or_else(|| installed.policy.resolvers().find(|r| r.via == Via::Direct))
+            {
+                decision.resolver = direct;
+                decision.route = false;
+                was_dyn_excluded = true;
+            }
+            if decision.route
+                && asked.qtype == TYPE_AAAA
+                && asked.qclass == CLASS_IN
+                && !self.sink.carries_ipv6()
+            {
+                self.stats.answered.fetch_add(1, Ordering::Relaxed);
+                info!(
+                    "dns",
+                    "AAAA {} → suppressed (IPv4-only tunnel, rule {}){}",
+                    asked.name,
+                    decision.rule,
+                    match &program {
+                        Some(program) => format!(" · asked by {}", program.name),
+                        None => String::new(),
+                    }
+                );
+                return empty_noerror_reply(query, asked.question_end);
+            }
             let Some(upstream) = installed.upstreams.get(&decision.resolver.id) else {
                 self.stats.failed.fetch_add(1, Ordering::Relaxed);
                 error!(
@@ -307,10 +429,15 @@ impl Resolver {
                 );
                 return failure_reply(query);
             };
-            // Copied out before the borrow ends, because the line printed below has to name the
-            // rule that decided even when the policy has been replaced since.
+            // Copied out before the query runs, because the line printed below has to name the
+            // rule that decided even if the policy is replaced while upstream.ask() is awaiting.
             let resolver = decision.resolver.id.clone();
-            let (route, rule) = (decision.route, decision.rule);
+            let (route, priority, rule_has_programs, rule) = (
+                decision.route,
+                decision.priority,
+                decision.has_programs,
+                decision.rule,
+            );
             // A resolver asked directly is asked from the line's address for it. Its address may be
             // routed into the tunnel for the rest of the machine, and an unbound socket would follow
             // that route and be answered from the exit.
@@ -319,9 +446,15 @@ impl Resolver {
                 Via::Tunnel => None,
             };
             let outcome = upstream.ask(query, from).await;
-            // The guard is dropped with the block, before anything is done with the answer: a
-            // policy being replaced must not wait on an upstream that is still thinking.
-            (outcome, route, resolver, rule)
+            (
+                outcome,
+                route,
+                priority,
+                rule_has_programs,
+                was_dyn_excluded,
+                resolver,
+                rule,
+            )
         };
 
         let asking = started.elapsed().as_millis();
@@ -351,18 +484,26 @@ impl Resolver {
 
         // Only an address answer to an address question becomes a route. Anything else is
         // forwarded and forgotten.
-        let asks_for_addresses =
-            route && matches!(asked.qtype, TYPE_A | TYPE_AAAA) && asked.qclass == CLASS_IN;
+        let is_addr_query = matches!(asked.qtype, TYPE_A | TYPE_AAAA) && asked.qclass == CLASS_IN;
         let found = message::read_answers(&reply).unwrap_or_default();
-        if asks_for_addresses && self.leases.record(&asked.name, &found, Instant::now()) {
-            // What the routing table took, not what the answer held. Those differ twice over: an
-            // answer repeats addresses that are already routed, and a v6 address is left out
-            // entirely unless the tunnel was measured carrying v6. Counting the answer made this
-            // number grow on lookups that routed nothing at all.
-            let installed = self.sink.routes_changed();
-            self.stats
-                .routed
-                .fetch_add(installed as u64, Ordering::Relaxed);
+        if is_addr_query && !found.is_empty() {
+            let addrs: Vec<IpAddr> = found.iter().map(|r| r.address).collect();
+            if self.sink.is_global_mode() {
+                if route {
+                    if priority {
+                        self.sink
+                            .record_server_priority_addresses(&asked.name, &addrs);
+                        self.sink.evict_bypass_addresses(&addrs);
+                    }
+                } else if !rule_has_programs && !was_dyn_excluded {
+                    self.sink.record_bypass_addresses(&asked.name, &addrs);
+                }
+            } else if route && self.leases.record(&asked.name, &found, Instant::now()) {
+                let installed = self.sink.routes_changed();
+                self.stats
+                    .routed
+                    .fetch_add(installed as u64, Ordering::Relaxed);
+            }
         }
 
         // Answers "why did that name go there" without anyone having had to ask in advance. One
@@ -396,8 +537,9 @@ impl Resolver {
 
     /// Let go of leases whose time has passed, and tell the routing table if anything went.
     pub fn expire(&self) {
+        let now = Instant::now();
         let before = self.leases.len();
-        if self.leases.expire(Instant::now()) {
+        if self.leases.expire(now) {
             debug!(
                 "dns",
                 "{} lease(s) expired, {} held",
@@ -406,6 +548,8 @@ impl Resolver {
             );
             self.sink.routes_changed();
         }
+        self.sink.expire_bypass_leases(now);
+        held(&self.dynamic_excluded_programs).retain(|_, exp| *exp > now);
     }
 }
 
@@ -451,7 +595,7 @@ pub async fn serve(resolver: Arc<Resolver>, listen: SocketAddr) -> std::io::Resu
 }
 
 async fn serve_udp(resolver: Arc<Resolver>, socket: Arc<UdpSocket>) -> std::io::Result<Infallible> {
-    let mut buffer = vec![0u8; 1500];
+    let mut buffer = vec![0u8; 4096];
     loop {
         let (read, from) = match socket.recv_from(&mut buffer).await {
             Ok(received) => received,
@@ -513,7 +657,10 @@ async fn converse(resolver: Arc<Resolver>, mut stream: TcpStream) -> std::io::Re
             return Ok(());
         }
         let mut query = vec![0u8; length];
-        stream.read_exact(&mut query).await?;
+        match tokio::time::timeout(TCP_IDLE, stream.read_exact(&mut query)).await {
+            Ok(Ok(_)) => {}
+            _ => return Ok(()),
+        }
 
         let Ok(permit) = resolver.in_flight.try_acquire() else {
             return Ok(());
@@ -529,9 +676,16 @@ async fn converse(resolver: Arc<Resolver>, mut stream: TcpStream) -> std::io::Re
         let Ok(length) = u16::try_from(reply.len()) else {
             return Ok(());
         };
-        stream.write_all(&length.to_be_bytes()).await?;
-        stream.write_all(&reply).await?;
-        stream.flush().await?;
+        let write_result = tokio::time::timeout(TCP_IDLE, async {
+            stream.write_all(&length.to_be_bytes()).await?;
+            stream.write_all(&reply).await?;
+            stream.flush().await
+        })
+        .await;
+        match write_result {
+            Ok(Ok(())) => {}
+            _ => return Ok(()),
+        }
     }
 }
 
@@ -596,6 +750,20 @@ fn type_name(qtype: u16) -> &'static str {
 /// name resolution over a bug that had already been survived.
 fn held<T>(lock: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Empty NOERROR reply with `ARCOUNT = 0`, stripping any trailing EDNS OPT section so
+/// `question_end` matches the returned packet length cleanly.
+fn empty_noerror_reply(query: &[u8], question_end: usize) -> Option<Vec<u8>> {
+    if query.len() < HEADER_LEN || question_end < HEADER_LEN || question_end > query.len() {
+        return None;
+    }
+    let mut reply = query[..question_end].to_vec();
+    reply[2] |= 0b1000_0000;
+    reply[3] = 0b1000_0000;
+    reply[4..6].copy_from_slice(&1u16.to_be_bytes());
+    reply[6..12].fill(0);
+    Some(reply)
 }
 
 /// The one message this module writes: the query, marked as a reply that could not be served.
@@ -733,5 +901,90 @@ mod tests {
         assert!(is_probe_name("Abc.MASQR-CHECK.INVALID"));
         assert!(!is_probe_name("example.com"));
         assert!(!is_probe_name("masqr-check.invalid.example.com"));
+    }
+
+    #[test]
+    fn empty_noerror_reply_strips_additional_records_and_sets_noerror() {
+        let mut query = vec![
+            0xab, 0xcd, // id
+            0x01, 0x20, // standard query, RD + AD
+            0x00, 0x01, // 1 question
+            0x00, 0x00, // 0 answers
+            0x00, 0x00, // 0 authority
+            0x00, 0x01, // 1 additional (OPT)
+        ];
+        for label in ["www", "youtube", "com"] {
+            query.push(label.len() as u8);
+            query.extend_from_slice(label.as_bytes());
+        }
+        query.push(0);
+        query.extend_from_slice(&TYPE_AAAA.to_be_bytes());
+        query.extend_from_slice(&CLASS_IN.to_be_bytes());
+        let question_end = query.len();
+        // Simulated EDNS OPT record
+        query.extend_from_slice(&[
+            0x00, 0x00, 0x29, 0x04, 0xd0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ]);
+
+        let parsed_query = message::read_query(&query).unwrap();
+        assert_eq!(parsed_query.question_end, question_end);
+
+        let reply = empty_noerror_reply(&query, parsed_query.question_end).unwrap();
+        assert_eq!(reply.len(), question_end);
+        assert_eq!(&reply[0..2], &[0xab, 0xcd]);
+        assert_eq!(reply[2] & 0b1000_0000, 0b1000_0000);
+        assert_eq!(reply[3], 0b1000_0000); // RA=1, RCODE=0 (NOERROR)
+        assert_eq!(&reply[4..6], &[0x00, 0x01]);
+        assert_eq!(&reply[6..12], &[0; 6]);
+        assert_eq!(message::read_query(&reply).unwrap().name, "www.youtube.com");
+        assert!(message::read_answers(&reply).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn routed_aaaa_is_suppressed_when_sink_is_ipv4_only() {
+        struct Ipv4OnlySink;
+        impl RouteSink for Ipv4OnlySink {
+            fn routes_changed(&self) -> usize {
+                0
+            }
+            fn line_source(&self, _: IpAddr) -> Option<IpAddr> {
+                None
+            }
+            fn carries_ipv6(&self) -> bool {
+                false
+            }
+        }
+
+        let resolver = Resolver::new(Arc::new(Leases::new()), Arc::new(Ipv4OnlySink), None);
+        let input: PolicyInput = serde_json::from_str(
+            r#"{
+                "resolvers": [
+                    { "id": "remote", "kind": "plain", "address": "127.0.0.2", "via": "tunnel" },
+                    { "id": "home", "kind": "plain", "address": "127.0.0.3", "via": "direct" }
+                ],
+                "rules": [
+                    { "match": { "suffix": "youtube.com" }, "resolver": "remote", "route": true },
+                    { "match": "any", "resolver": "home", "route": false }
+                ]
+            }"#,
+        )
+        .unwrap();
+        resolver.install(input).await.unwrap();
+
+        let mut query = vec![0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+        for label in ["www", "youtube", "com"] {
+            query.push(label.len() as u8);
+            query.extend_from_slice(label.as_bytes());
+        }
+        query.push(0);
+        query.extend_from_slice(&TYPE_AAAA.to_be_bytes());
+        query.extend_from_slice(&CLASS_IN.to_be_bytes());
+
+        let reply = resolver.answer(&query, None).await.unwrap();
+        assert_eq!(&reply[0..2], &[0x12, 0x34]);
+        assert_eq!(reply[2] & 0b1000_0000, 0b1000_0000);
+        assert_eq!(reply[3] & 0x0f, 0); // NOERROR
+        assert_eq!(&reply[6..12], &[0; 6]);
+        assert!(message::read_answers(&reply).unwrap().is_empty());
     }
 }

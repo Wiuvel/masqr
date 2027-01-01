@@ -9,7 +9,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Platform-Windows_%7C_Android-0078D6?style=flat-square" alt="Windows | Android">
   <img src="https://img.shields.io/badge/Rust-2024-000000?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024">
-  <img src="https://img.shields.io/badge/Version-0.1.1-F38020?style=flat-square" alt="0.1.1">
+  <img src="https://img.shields.io/badge/Version-0.1.2-F38020?style=flat-square" alt="0.1.2">
   <img src="https://img.shields.io/badge/License-MIT_%2F_Apache--2.0-22C55E?style=flat-square" alt="MIT / Apache-2.0">
 </p>
 

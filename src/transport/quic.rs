@@ -20,13 +20,14 @@
 //! path MTU discovery has made room for the adapter's largest packet. A path that never gets there
 //! is not one this carrier can use, and HTTP/2 carries instead.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use quinn::VarInt;
+use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use tokio::sync::{oneshot, watch};
 
 use super::carrier;
@@ -51,8 +52,11 @@ const REQUEST: [(&[u8], &[u8]); 7] = [
     (b"user-agent", b""),
 ];
 
-/// The connection id length the endpoint wants: the longest QUIC allows.
+/// The connection id length the Cloudflare endpoint wants: the longest QUIC allows.
 const CID_LEN: usize = 20;
+
+/// Shorter connection IDs for external MASQUE endpoints to save 12 bytes per QUIC packet.
+const EXTERNAL_CID_LEN: usize = 8;
 
 /// How long the QUIC handshake may take. It is measured in tens of milliseconds; a link that drops
 /// UDP to the endpoint never finishes it, and this is what that costs before HTTP/2 is tried.
@@ -76,14 +80,21 @@ const PATH_POLL: Duration = Duration::from_millis(20);
 #[cfg(target_os = "android")]
 const KEEP_ALIVE: Duration = Duration::from_secs(15);
 #[cfg(not(target_os = "android"))]
-const KEEP_ALIVE: Duration = Duration::from_secs(2);
+const KEEP_ALIVE: Duration = Duration::from_secs(3);
 
 /// How long the connection survives hearing nothing at all. The engine's own check notices sooner;
 /// this is what ends a connection nothing is asking about.
 #[cfg(target_os = "android")]
 const IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 #[cfg(not(target_os = "android"))]
-const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// OS UDP socket receive/send buffer size. Windows defaults to 64 KiB, which drops packets under
+/// 100+ Mbps bursts because `quinn-udp` does not resize buffers on Windows.
+#[cfg(target_os = "android")]
+const UDP_SOCKET_BUF: usize = 1024 * 1024;
+#[cfg(not(target_os = "android"))]
+const UDP_SOCKET_BUF: usize = 4 * 1024 * 1024;
 
 /// The most outgoing datagram bytes QUIC holds before a send waits.
 ///
@@ -92,9 +103,15 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 /// buffer is in a plain FIFO that decides nothing. About two dozen full packets keeps the path fed
 /// without moving the queue out of the place built to manage it.
 #[cfg(target_os = "android")]
-const SEND_BUFFER: usize = 32 * 1024;
+const SEND_BUFFER: usize = 96 * 1024;
 #[cfg(not(target_os = "android"))]
-const SEND_BUFFER: usize = 64 * 1024;
+const SEND_BUFFER: usize = 128 * 1024;
+
+/// Maximum incoming datagrams buffered per QUIC connection before dropping.
+#[cfg(target_os = "android")]
+const RECV_BUFFER: usize = 1024 * 1024;
+#[cfg(not(target_os = "android"))]
+const RECV_BUFFER: usize = 4 * 1024 * 1024;
 
 /// How often [`Health::probe`] looks for word from the endpoint.
 const PROBE_POLL: Duration = Duration::from_millis(50);
@@ -189,6 +206,8 @@ pub struct Receiver {
 pub struct Health {
     session: Arc<Session>,
     ended: watch::Receiver<Option<Ended>>,
+    stream_id: u64,
+    is_v6: bool,
 }
 
 impl Sender {
@@ -283,9 +302,19 @@ impl Health {
 
     /// Bind a fresh UDP socket so an active QUIC connection can migrate across interfaces.
     pub fn rebind(&self) -> Result<(), ConnectError> {
-        let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        let socket = bind_udp_socket(self.is_v6)?;
         self.session.link.endpoint.rebind(socket)?;
         Ok(())
+    }
+
+    /// Returns `true` when the active path's datagram budget still fits a full adapter packet.
+    pub fn path_fits_packet(&self) -> bool {
+        let needed = carrier::largest_packet() + http3::datagram_overhead(self.stream_id);
+        self.session
+            .link
+            .connection
+            .max_datagram_size()
+            .is_some_and(|room| room >= needed)
     }
 
     /// Wait for word from the endpoint, and give QUIC's round-trip estimate when it comes.
@@ -451,10 +480,16 @@ async fn wait_for_room(connection: &quinn::Connection, needed: usize) -> Result<
 fn transport_config() -> quinn::TransportConfig {
     let mut transport = quinn::TransportConfig::default();
     let mut mtu = quinn::MtuDiscoveryConfig::default();
-    mtu.upper_bound(if cfg!(target_os = "android") { 1400 } else { 1452 })
-        .black_hole_cooldown(Duration::from_secs(30));
+    mtu.upper_bound(if cfg!(target_os = "android") {
+        1400
+    } else {
+        1452
+    })
+    .black_hole_cooldown(Duration::from_secs(10));
+    let mut bbr = quinn::congestion::BbrConfig::default();
+    bbr.initial_window(64 * 1024);
     transport
-        .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()))
+        .congestion_controller_factory(Arc::new(bbr))
         .mtu_discovery_config(Some(mtu))
         .max_idle_timeout(Some(
             IDLE_TIMEOUT
@@ -462,7 +497,10 @@ fn transport_config() -> quinn::TransportConfig {
                 .expect("idle timeout fits quinn VarInt"),
         ))
         .keep_alive_interval(Some(KEEP_ALIVE))
+        .send_window(16 * 1024 * 1024)
+        .receive_window(VarInt::from_u32(16 * 1024 * 1024))
         .datagram_send_buffer_size(SEND_BUFFER)
+        .datagram_receive_buffer_size(Some(RECV_BUFFER))
         // An HTTP/3 server never opens a bidirectional stream to a client.
         .max_concurrent_bidi_streams(VarInt::from_u32(0));
     transport
@@ -478,6 +516,50 @@ pub async fn connect(identity: &Identity) -> Result<(Tunnel, Stages), ConnectErr
     connect_at(identity, peer).await
 }
 
+/// Open the tunnel over IPv6 using the endpoint registered with the identity.
+pub async fn connect_v6(identity: &Identity) -> Result<(Tunnel, Stages), ConnectError> {
+    let written = identity.endpoint_v6.trim();
+    if written.is_empty() {
+        return Err(ConnectError::BadEndpoint(written.to_string()));
+    }
+    let default_port = if identity.access_token.contains('.') {
+        443
+    } else {
+        2408
+    };
+    let peer: SocketAddr = written
+        .parse::<SocketAddr>()
+        .or_else(|_| {
+            let bare = written.trim_start_matches('[').trim_end_matches(']');
+            bare.parse::<Ipv6Addr>()
+                .map(|ip| SocketAddr::new(IpAddr::V6(ip), default_port))
+        })
+        .map_err(|_| ConnectError::BadEndpoint(written.to_string()))?;
+    connect_at(identity, peer).await
+}
+
+fn bind_udp_socket(is_v6: bool) -> std::io::Result<std::net::UdpSocket> {
+    if is_v6 {
+        let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+        let _ = socket.set_only_v6(true);
+        let _ = socket.set_recv_buffer_size(UDP_SOCKET_BUF);
+        let _ = socket.set_send_buffer_size(UDP_SOCKET_BUF);
+        socket.bind(&SockAddr::from(SocketAddrV6::new(
+            Ipv6Addr::UNSPECIFIED,
+            0,
+            0,
+            0,
+        )))?;
+        Ok(socket.into())
+    } else {
+        let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+        let _ = socket.set_recv_buffer_size(UDP_SOCKET_BUF);
+        let _ = socket.set_send_buffer_size(UDP_SOCKET_BUF);
+        socket.bind(&SockAddr::from(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)))?;
+        Ok(socket.into())
+    }
+}
+
 /// The same, to a given address and port.
 async fn connect_at(
     identity: &Identity,
@@ -491,9 +573,14 @@ async fn connect_at(
     let mut client = quinn::ClientConfig::new(Arc::new(crypto));
     client.transport_config(Arc::new(transport_config()));
 
-    let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+    let socket = bind_udp_socket(peer.is_ipv6())?;
     let mut config = quinn::EndpointConfig::default();
-    config.cid_generator(|| Box::new(quinn_proto::RandomConnectionIdGenerator::new(CID_LEN)));
+    let cid_len = if identity.access_token.contains('.') {
+        EXTERNAL_CID_LEN
+    } else {
+        CID_LEN
+    };
+    config.cid_generator(move || Box::new(quinn_proto::RandomConnectionIdGenerator::new(cid_len)));
     let endpoint = quinn::Endpoint::new(config, None, socket, Arc::new(quinn::TokioRuntime))?;
 
     let handshake = super::handshake::selected();
@@ -560,7 +647,7 @@ async fn connect_at(
         let (mut request, mut response) = connection.open_bi().await?;
         if identity.access_token.contains('.') {
             let mut fields = REQUEST.to_vec();
-            fields.push((b"x-rvn-lease", identity.access_token.as_bytes()));
+            fields.push((b"x-masque-lease", identity.access_token.as_bytes()));
             request.write_all(&http3::headers_frame(&fields)).await?;
         } else {
             request.write_all(&http3::headers_frame(&REQUEST)).await?;
@@ -616,7 +703,12 @@ async fn connect_at(
                 stream_id,
                 ended: ended.clone(),
             }),
-            health: TunnelHealth::H3(Health { session, ended }),
+            health: TunnelHealth::H3(Health {
+                session,
+                ended,
+                stream_id,
+                is_v6: peer.is_ipv6(),
+            }),
         },
         Stages::H3 {
             quic_ms,
@@ -660,6 +752,7 @@ mod tests {
             .expect("a certificate");
         let private =
             rustls::pki_types::PrivateKeyDer::try_from(key.serialize_der()).expect("a PKCS#8 key");
+        #[allow(deprecated)]
         let mut tls = rustls::ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(vec![certificate.der().clone()], private)
@@ -853,7 +946,9 @@ mod tests {
         let TunnelHealth::H3(ref health) = tunnel.health else {
             panic!("expected H3 health");
         };
+        assert!(health.path_fits_packet());
         health.rebind().expect("rebind succeeds on open endpoint");
+        assert!(health.path_fits_packet());
 
         let sent = packet();
         tunnel.send(sent.clone()).await.expect("send after rebind");

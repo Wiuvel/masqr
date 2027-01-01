@@ -54,9 +54,14 @@ pub mod log;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[cfg(windows)]
+pub mod app_router;
+pub mod bypass;
+#[cfg(windows)]
 pub mod control;
 #[cfg(windows)]
 pub mod core;
+#[cfg(windows)]
+pub mod direct;
 #[cfg(windows)]
 pub mod dns;
 #[cfg(windows)]

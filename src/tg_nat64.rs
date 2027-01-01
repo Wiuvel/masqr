@@ -13,7 +13,8 @@ use crate::ip::{Sum, ipv4_checksum};
 use crate::transport::Tunnel;
 
 pub const TG_DC2_PROBE_V4: Ipv4Addr = Ipv4Addr::new(149, 154, 167, 51);
-pub const TG_DC2_PROBE_V6: Ipv6Addr = Ipv6Addr::new(0x2001, 0x067c, 0x04e8, 0xf002, 0, 0, 0, 0x000a);
+pub const TG_DC2_PROBE_V6: Ipv6Addr =
+    Ipv6Addr::new(0x2001, 0x067c, 0x04e8, 0xf002, 0, 0, 0, 0x000a);
 pub const TG_PROBE_PORT: u16 = 443;
 
 pub const TG_DC2_V6: Ipv6Addr = TG_DC2_PROBE_V6;
@@ -38,10 +39,7 @@ pub fn map_telegram_v4_to_v6(dst: Ipv4Addr) -> Option<Ipv6Addr> {
         return Some(TG_WEB_V6);
     }
     // Telegram DC4 (Amsterdam media/main): 149.154.167.90-98 and 91.108.4.0/22
-    if (octets[0] == 149
-        && octets[1] == 154
-        && octets[2] == 167
-        && (90..=98).contains(&octets[3]))
+    if (octets[0] == 149 && octets[1] == 154 && octets[2] == 167 && (90..=98).contains(&octets[3]))
         || (octets[0] == 91 && octets[1] == 108 && (octets[2] & 0xfc) == 4)
     {
         return Some(TG_DC4_V6);
@@ -245,7 +243,12 @@ impl TgNat64 {
         let tsum = tcp_checksum_v4(orig_dst_v4, self.inside_v4, &tcp);
         tcp[16..18].copy_from_slice(&tsum.to_be_bytes());
 
-        Some(assemble_ipv4_tcp(orig_dst_v4, self.inside_v4, orig_sport, &tcp))
+        Some(assemble_ipv4_tcp(
+            orig_dst_v4,
+            self.inside_v4,
+            orig_sport,
+            &tcp,
+        ))
     }
 
     fn alloc_port(&mut self, remote_v6: Ipv6Addr, remote_port: u16) -> Option<u16> {
@@ -269,19 +272,19 @@ impl TgNat64 {
 
     fn evict(&mut self, now: Instant) {
         let mut stale_rev = Vec::new();
-        self.forward.retain(|_, v| {
+        self.forward.retain(|k, v| {
             let max_age = if v.closed { CLOSED_IDLE } else { OPEN_IDLE };
             let keep = now.saturating_duration_since(v.last_seen) < max_age;
             if !keep {
-                stale_rev.push((v.dst_v6, v.nat_sport));
+                stale_rev.push((v.dst_v6, k.2, v.nat_sport));
             }
             keep
         });
         if !stale_rev.is_empty() {
-            self.reverse.retain(|(rv6, _, nat_port), rv| {
+            self.reverse.retain(|(rv6, dport, nat_port), rv| {
                 let max_age = if rv.closed { CLOSED_IDLE } else { OPEN_IDLE };
                 let expired = now.saturating_duration_since(rv.last_seen) >= max_age;
-                !expired && !stale_rev.contains(&(*rv6, *nat_port))
+                !expired && !stale_rev.contains(&(*rv6, *dport, *nat_port))
             });
         }
 
@@ -345,13 +348,9 @@ pub async fn probe_v4_blackhole(
     while tokio::time::Instant::now() < deadline {
         match tokio::time::timeout_at(deadline, tunnel.recv()).await {
             Ok(Ok(Some(pkt))) => {
-                if let Some((flags, seq, ack, _)) = parse_ipv4_tcp_packet(
-                    &pkt,
-                    TG_DC2_PROBE_V4,
-                    inside_v4,
-                    TG_PROBE_PORT,
-                    sport_v4,
-                ) && (flags & 0x12) == 0x12
+                if let Some((flags, seq, ack, _)) =
+                    parse_ipv4_tcp_packet(&pkt, TG_DC2_PROBE_V4, inside_v4, TG_PROBE_PORT, sport_v4)
+                    && (flags & 0x12) == 0x12
                     && ack == isn4.wrapping_add(1)
                 {
                     let rst4 = build_ipv4_tcp_packet(
@@ -616,7 +615,9 @@ mod tests {
     }
 
     fn test_v6() -> Ipv6Addr {
-        Ipv6Addr::new(0x2606, 0x4700, 0x110, 0x8d29, 0x583d, 0xe2db, 0x933b, 0x2b58)
+        Ipv6Addr::new(
+            0x2606, 0x4700, 0x110, 0x8d29, 0x583d, 0xe2db, 0x933b, 0x2b58,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -739,16 +740,8 @@ mod tests {
         let small_syn6 = nat.translate_v4_to_v6(&small_syn4).unwrap();
         assert_eq!(&small_syn6[60..64], &[0x02, 0x04, 0x02, 0x18]);
 
-        let synack6 = build_ipv6_tcp_packet(
-            TG_DC2_V6,
-            test_v6(),
-            443,
-            nat_sport,
-            5000,
-            1001,
-            0x12,
-            &[],
-        );
+        let synack6 =
+            build_ipv6_tcp_packet(TG_DC2_V6, test_v6(), 443, nat_sport, 5000, 1001, 0x12, &[]);
         let synack4 = nat
             .translate_v6_to_v4(&synack6)
             .expect("SYN-ACK must reverse");
@@ -784,16 +777,61 @@ mod tests {
     #[test]
     fn passes_through_native_ipv6_outside_nat_port_range() {
         let mut nat = TgNat64::new(test_v4(), test_v6(), 1280);
-        let native_pkt = build_ipv6_tcp_packet(
-            TG_DC2_V6,
-            test_v6(),
-            443,
-            49158,
-            10,
-            20,
-            0x18,
-            b"hello",
-        );
+        let native_pkt =
+            build_ipv6_tcp_packet(TG_DC2_V6, test_v6(), 443, 49158, 10, 20, 0x18, b"hello");
         assert!(nat.translate_v6_to_v4(&native_pkt).is_none());
+    }
+
+    #[test]
+    fn evicting_expired_flow_does_not_drop_active_flow_sharing_nat_port_on_different_dport() {
+        let mut nat = TgNat64::new(test_v4(), test_v6(), 1280);
+        let orig_dst = Ipv4Addr::new(149, 154, 167, 50);
+        let now = Instant::now();
+        let old = now - CLOSED_IDLE - Duration::from_secs(1);
+
+        nat.forward.insert(
+            (orig_dst, 1000, 80),
+            ForwardFlow {
+                dst_v6: TG_DC2_V6,
+                nat_sport: 20_500,
+                last_seen: old,
+                closed: true,
+            },
+        );
+        nat.reverse.insert(
+            (TG_DC2_V6, 80, 20_500),
+            ReverseFlow {
+                orig_dst_v4: orig_dst,
+                orig_sport: 1000,
+                last_seen: old,
+                closed: true,
+            },
+        );
+
+        nat.forward.insert(
+            (orig_dst, 2000, 443),
+            ForwardFlow {
+                dst_v6: TG_DC2_V6,
+                nat_sport: 20_500,
+                last_seen: now,
+                closed: false,
+            },
+        );
+        nat.reverse.insert(
+            (TG_DC2_V6, 443, 20_500),
+            ReverseFlow {
+                orig_dst_v4: orig_dst,
+                orig_sport: 2000,
+                last_seen: now,
+                closed: false,
+            },
+        );
+
+        nat.evict(now);
+
+        assert!(!nat.forward.contains_key(&(orig_dst, 1000, 80)));
+        assert!(!nat.reverse.contains_key(&(TG_DC2_V6, 80, 20_500)));
+        assert!(nat.forward.contains_key(&(orig_dst, 2000, 443)));
+        assert!(nat.reverse.contains_key(&(TG_DC2_V6, 443, 20_500)));
     }
 }

@@ -12,10 +12,13 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
 
+use crate::app_router::{AppRoutingConfig, FlowAction, FlowRouter};
+use crate::bypass::BypassConfig;
+use crate::dns::asker::Program;
 use crate::dns::lease::Leases;
-use crate::dns::server::RouteSink;
+use crate::dns::server::{Resolver, RouteSink};
 use crate::transport::Stages;
-use crate::tun::{Adapter, Change, Prefix, Routes, TunError};
+use crate::tun::{Adapter, Change, DirectRoutes, Prefix, Routes, TunError};
 
 /// Packets and bytes in one direction.
 #[derive(Default)]
@@ -122,6 +125,29 @@ pub struct Core {
     /// installed is this set together with whatever DNS has learned, and neither may erase the
     /// other when it changes.
     asked: Mutex<BTreeSet<Prefix>>,
+    /// Static bypass prefixes requested by the application (exclusions in global L3 mode).
+    asked_bypass: Mutex<BTreeSet<Prefix>>,
+    /// Authoritative protected prefixes (server-priority CIDRs, tunnel resolvers) that must never
+    /// be bypassed onto the physical interface.
+    protected: Mutex<Vec<Prefix>>,
+    /// Authoritative server-priority prefixes (tunnel-forced even for excluded apps).
+    server_priority: Mutex<Vec<Prefix>>,
+    /// Dynamic server-priority IP leases learned from authoritative priority DNS rules.
+    server_priority_leases: Arc<Leases>,
+    /// Per-app flow router (active when app routing is enabled in control interface).
+    flow_router: FlowRouter,
+    /// Physical-interface direct bypass routes (outside Wintun), removed cleanly on Drop.
+    direct_routes: Mutex<DirectRoutes>,
+    /// Dynamic direct bypass IP leases (DNS `route: false` in global mode, DPI torrent, games).
+    bypass_leases: Arc<Leases>,
+    /// Active tunnel endpoint IP prefixes pinned outside Wintun in global L3 mode.
+    pinned_endpoints: Mutex<BTreeSet<Prefix>>,
+    /// Direct DNS resolver IPs pinned outside Wintun in global L3 mode.
+    direct_resolvers: Mutex<BTreeSet<Prefix>>,
+    /// True when `asked` includes both `0.0.0.0/1` and `128.0.0.0/1`.
+    global_mode: AtomicBool,
+    /// Packet-level bypass flags (BitTorrent DPI, game UDP/TCP ports).
+    bypass_flags: Mutex<BypassConfig>,
     /// What DNS has learned. Addresses, with an expiry, that became routes because a name the
     /// policy claims resolved to them.
     leases: Arc<Leases>,
@@ -171,6 +197,17 @@ impl Core {
             adapter,
             routes: Mutex::new(Routes::default()),
             asked: Mutex::new(BTreeSet::new()),
+            asked_bypass: Mutex::new(BTreeSet::new()),
+            protected: Mutex::new(Vec::new()),
+            server_priority: Mutex::new(Vec::new()),
+            server_priority_leases: Arc::new(Leases::new()),
+            flow_router: FlowRouter::new(),
+            direct_routes: Mutex::new(DirectRoutes::default()),
+            bypass_leases: Arc::new(Leases::new()),
+            pinned_endpoints: Mutex::new(BTreeSet::new()),
+            direct_resolvers: Mutex::new(BTreeSet::new()),
+            global_mode: AtomicBool::new(false),
+            bypass_flags: Mutex::new(BypassConfig::default()),
             leases: Arc::new(Leases::new()),
             stop: watch::Sender::new(false),
             reconnects: watch::Sender::new(0),
@@ -212,13 +249,230 @@ impl Core {
     /// takes away an address a name is currently resolving to, and an expiring lease never takes
     /// away a prefix the application asked for.
     pub fn set_routes(&self, wanted: &BTreeSet<Prefix>) -> Result<Change, TunError> {
+        let is_global = wanted.contains(&(IpAddr::V4(std::net::Ipv4Addr::new(0, 0, 0, 0)), 1))
+            && wanted.contains(&(IpAddr::V4(std::net::Ipv4Addr::new(128, 0, 0, 0)), 1));
+        self.global_mode.store(is_global, Ordering::Relaxed);
         *self.locked_asked() = wanted.clone();
+        // Pin physical bypass routes (endpoints, direct DNS, exclusions) BEFORE installing /1.
+        self.refresh_direct_routes();
         self.install_union()
+    }
+
+    /// Replace routing set together with static bypass, protected, and server-priority prefixes.
+    pub fn set_routes_with_policy(
+        &self,
+        wanted: &BTreeSet<Prefix>,
+        bypass: &BTreeSet<Prefix>,
+        protected: &[Prefix],
+        server_priority: &[Prefix],
+    ) -> Result<Change, TunError> {
+        *self.locked_asked_bypass() = bypass.clone();
+        *self.locked_protected() = protected.to_vec();
+        *self.locked_server_priority() = server_priority.to_vec();
+        // Drop any dynamic bypass lease that is now protected.
+        for ip in self.bypass_leases.addresses() {
+            if self.is_protected(ip) {
+                self.bypass_leases.remove(ip);
+            }
+        }
+        self.set_routes(wanted)
+    }
+
+    pub fn set_app_routing(&self, cfg: AppRoutingConfig) {
+        self.flow_router.set_config(cfg);
+    }
+
+    pub fn app_routing_config(&self) -> AppRoutingConfig {
+        self.flow_router.config()
+    }
+
+    pub fn app_routing_generation(&self) -> watch::Receiver<u64> {
+        self.flow_router.subscribe_generation()
+    }
+
+    pub fn classify_flow(
+        &self,
+        packet: &[u8],
+        resolver: &Resolver,
+        now: Instant,
+    ) -> (FlowAction, Option<Arc<Program>>) {
+        let dst = destination_of_packet(packet);
+        let is_priority = dst.is_some_and(|ip| self.is_server_priority(ip));
+        self.flow_router
+            .classify_packet(packet, is_priority, resolver, now)
+    }
+
+    pub fn should_program_be_tunnel(
+        &self,
+        program: Option<&Program>,
+        resolver: &Resolver,
+        now: Instant,
+    ) -> bool {
+        let dyn_excluded = program
+            .is_some_and(|p| resolver.is_dynamically_excluded(&p.path, now));
+        self.flow_router
+            .should_program_be_tunnel(program, dyn_excluded)
+    }
+
+    /// True ONLY for authoritative server-priority prefixes and DNS leases.
+    /// Does NOT include `1.1.1.1`/`1.0.0.1` so excluded browsers' DoH can still go direct.
+    pub fn is_server_priority(&self, ip: IpAddr) -> bool {
+        if self
+            .locked_server_priority()
+            .iter()
+            .any(|&(net, len)| prefix_covers(net, len, ip))
+        {
+            return true;
+        }
+        self.server_priority_leases.addresses().into_iter().any(|p| p == ip)
+    }
+
+    pub fn is_global_mode(&self) -> bool {
+        self.global_mode.load(Ordering::Relaxed)
+    }
+
+    pub fn set_bypass_flags(&self, cfg: BypassConfig) {
+        *self
+            .bypass_flags
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = cfg;
+    }
+
+    pub fn bypass_flags(&self) -> BypassConfig {
+        *self
+            .bypass_flags
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn set_pinned_endpoint(&self, endpoint: Option<IpAddr>) {
+        let mut pinned = self
+            .pinned_endpoints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let next: BTreeSet<Prefix> = endpoint
+            .into_iter()
+            .map(|ip| (ip, if ip.is_ipv4() { 32 } else { 128 }))
+            .collect();
+        if *pinned != next {
+            *pinned = next;
+            drop(pinned);
+            self.refresh_direct_routes();
+        }
+    }
+
+    pub fn is_protected(&self, ip: IpAddr) -> bool {
+        // Tunnel DNS resolvers are always protected from OS DirectRoutes bypass.
+        if matches!(
+            ip,
+            IpAddr::V4(v4) if v4 == std::net::Ipv4Addr::new(1, 1, 1, 1)
+                || v4 == std::net::Ipv4Addr::new(1, 0, 0, 1)
+        ) {
+            return true;
+        }
+        if self
+            .locked_protected()
+            .iter()
+            .any(|&(net, len)| prefix_covers(net, len, ip))
+        {
+            return true;
+        }
+        self.is_server_priority(ip)
+    }
+
+    /// Add a dynamic bypass `/32` or `/128` route on the physical interface.
+    /// Returns `false` if the address is loopback, link-local, unspecified, or protected.
+    pub fn record_bypass_ip(&self, ip: IpAddr, reason: &str, now: Instant) -> bool {
+        if is_unroutable_bypass_ip(ip) || self.is_protected(ip) {
+            return false;
+        }
+        let added = self
+            .bypass_leases
+            .record_ip(ip, reason, std::time::Duration::from_secs(300), now);
+        if added && self.is_global_mode() {
+            self.refresh_direct_routes();
+        }
+        added
+    }
+
+    /// Evict an IP from dynamic bypass leases (e.g. when a server-priority rule matches it).
+    pub fn evict_bypass_ip(&self, ip: IpAddr) {
+        if self.bypass_leases.remove(ip) && self.is_global_mode() {
+            self.refresh_direct_routes();
+        }
+    }
+
+    /// Reconcile physical-interface bypass routes (endpoints, direct DNS, static & dynamic bypass).
+    pub fn refresh_direct_routes(&self) {
+        let mut direct = self
+            .direct_routes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.is_global_mode() {
+            direct.clear();
+            return;
+        }
+        let mut wanted: BTreeSet<Prefix> = BTreeSet::new();
+        wanted.extend(
+            self.pinned_endpoints
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .copied(),
+        );
+        wanted.extend(
+            self.direct_resolvers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .copied(),
+        );
+        for &prefix in self.locked_asked_bypass().iter() {
+            if !self.is_protected(prefix.0) {
+                wanted.insert(prefix);
+            }
+        }
+        for ip in self.bypass_leases.addresses() {
+            if !is_unroutable_bypass_ip(ip) && !self.is_protected(ip) {
+                wanted.insert((ip, if ip.is_ipv4() { 32 } else { 128 }));
+            }
+        }
+        let ours = self.adapter.luid();
+        let gw_v4 = crate::tun::outside::default_gateway(
+            ours,
+            windows_sys::Win32::Networking::WinSock::AF_INET,
+        );
+        let gw_v6 = crate::tun::outside::default_gateway(
+            ours,
+            windows_sys::Win32::Networking::WinSock::AF_INET6,
+        );
+        let change = direct.apply(gw_v4, gw_v6, &wanted);
+        if !change.is_empty() {
+            debug!(
+                "bypass",
+                "+{} -{}, {} direct route(s) now",
+                change.added.len(),
+                change.removed.len(),
+                direct.installed_count()
+            );
+        }
+    }
+
+    pub fn clear_direct_routes(&self) {
+        self.direct_routes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     /// Make the routing table agree with what is currently asked for and leased.
     pub fn refresh_routes(&self) -> Result<Change, TunError> {
         self.install_union()
+    }
+
+    /// Reset the cached IPv6 probe result so the next tunnel connection re-measures IPv6 support.
+    pub fn reset_ipv6_probe(&self) {
+        self.v6.store(Ipv6Support::Unknown as u8, Ordering::Relaxed);
     }
 
     /// Whether the application asked for IPv6 to be carried.
@@ -293,8 +547,12 @@ impl Core {
         let mut routes = self.locked_routes();
         let carries_v6 = self.routes_ipv6();
         let mut wanted = self.locked_asked().clone();
-        for address in self.leases.addresses() {
-            wanted.insert((address, if address.is_ipv4() { 32 } else { 128 }));
+        // In global L3 mode `/1` routes already cover all destinations, so individual DNS `/32`
+        // tunnel routes are unnecessary overhead in the Windows routing table.
+        if !self.is_global_mode() {
+            for address in self.leases.addresses() {
+                wanted.insert((address, if address.is_ipv4() { 32 } else { 128 }));
+            }
         }
         // Whatever the two halves asked for, a v6 prefix goes in only if the tunnel was measured
         // carrying v6 and the application asked for it. A name that resolved to an AAAA is still
@@ -335,6 +593,7 @@ impl Core {
     /// it makes the claim this design rests on checkable on demand — that replacing a tunnel
     /// moves neither the adapter nor a single route.
     pub fn reconnect(&self) {
+        self.reset_ipv6_probe();
         self.reconnects.send_modify(|asked| *asked += 1);
     }
 
@@ -413,6 +672,24 @@ impl Core {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    fn locked_asked_bypass(&self) -> std::sync::MutexGuard<'_, BTreeSet<Prefix>> {
+        self.asked_bypass
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn locked_protected(&self) -> std::sync::MutexGuard<'_, Vec<Prefix>> {
+        self.protected
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn locked_server_priority(&self) -> std::sync::MutexGuard<'_, Vec<Prefix>> {
+        self.server_priority
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// A lookup table only; a panic cannot leave an entry half-written.
     fn locked_line_sources(&self) -> std::sync::MutexGuard<'_, HashMap<IpAddr, LineSource>> {
         self.line_sources
@@ -440,6 +717,85 @@ impl RouteSink for Core {
         self.refresh_routes()
             .map(|change| change.added.len())
             .unwrap_or(0)
+    }
+
+    fn carries_ipv6(&self) -> bool {
+        self.routes_ipv6()
+    }
+
+    fn is_global_mode(&self) -> bool {
+        Core::is_global_mode(self)
+    }
+
+    fn record_bypass_addresses(&self, name: &str, addrs: &[IpAddr]) {
+        let now = Instant::now();
+        let mut changed = false;
+        for &ip in addrs {
+            if is_unroutable_bypass_ip(ip) || self.is_protected(ip) {
+                continue;
+            }
+            if self
+                .bypass_leases
+                .record_ip(ip, name, std::time::Duration::from_secs(300), now)
+            {
+                changed = true;
+            }
+        }
+        if changed && self.is_global_mode() {
+            self.refresh_direct_routes();
+        }
+    }
+
+    fn record_server_priority_addresses(&self, name: &str, addrs: &[IpAddr]) {
+        let now = Instant::now();
+        let mut changed = false;
+        for &ip in addrs {
+            if is_unroutable_bypass_ip(ip) {
+                continue;
+            }
+            self.server_priority_leases
+                .record_ip(ip, name, std::time::Duration::from_secs(300), now);
+            if self.bypass_leases.remove(ip) {
+                changed = true;
+            }
+        }
+        if changed && self.is_global_mode() {
+            self.refresh_direct_routes();
+        }
+    }
+
+    fn evict_bypass_addresses(&self, addrs: &[IpAddr]) {
+        let mut changed = false;
+        for &ip in addrs {
+            if self.bypass_leases.remove(ip) {
+                changed = true;
+            }
+        }
+        if changed && self.is_global_mode() {
+            self.refresh_direct_routes();
+        }
+    }
+
+    fn expire_bypass_leases(&self, now: Instant) {
+        self.server_priority_leases.expire(now);
+        if self.bypass_leases.expire(now) && self.is_global_mode() {
+            self.refresh_direct_routes();
+        }
+    }
+
+    fn set_direct_resolvers(&self, addrs: Vec<IpAddr>) {
+        let next: BTreeSet<Prefix> = addrs
+            .into_iter()
+            .filter(|ip| !is_unroutable_bypass_ip(*ip))
+            .map(|ip| (ip, if ip.is_ipv4() { 32 } else { 128 }))
+            .collect();
+        *self
+            .direct_resolvers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+        if self.is_global_mode() {
+            self.refresh_direct_routes();
+        }
     }
 
     /// Looked up once per destination and line, and again after `LINE_SOURCE_TTL`: the lookup
@@ -478,5 +834,63 @@ impl RouteSink for Core {
             },
         );
         from
+    }
+}
+
+fn destination_of_packet(pkt: &[u8]) -> Option<IpAddr> {
+    match pkt.first().map(|b| b >> 4) {
+        Some(4) if pkt.len() >= 20 => {
+            let octets: [u8; 4] = pkt[16..20].try_into().ok()?;
+            Some(IpAddr::from(octets))
+        }
+        Some(6) if pkt.len() >= 40 => {
+            let octets: [u8; 16] = pkt[24..40].try_into().ok()?;
+            Some(IpAddr::from(octets))
+        }
+        _ => None,
+    }
+}
+
+fn is_unroutable_bypass_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_unspecified()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_private()
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xffc0 == 0xfe80)
+                || (v6.segments()[0] & 0xfe00 == 0xfc00)
+        }
+    }
+}
+
+fn prefix_covers(prefix: IpAddr, length: u8, ip: IpAddr) -> bool {
+    match (prefix, ip) {
+        (IpAddr::V4(net), IpAddr::V4(dst)) => {
+            let len = u32::from(length.min(32));
+            if len == 0 {
+                true
+            } else {
+                let mask = u32::MAX << (32 - len);
+                (u32::from(net) & mask) == (u32::from(dst) & mask)
+            }
+        }
+        (IpAddr::V6(net), IpAddr::V6(dst)) => {
+            let len = u32::from(length.min(128));
+            if len == 0 {
+                true
+            } else {
+                let mask = u128::MAX << (128 - len);
+                (u128::from(net) & mask) == (u128::from(dst) & mask)
+            }
+        }
+        _ => false,
     }
 }

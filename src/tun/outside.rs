@@ -27,6 +27,51 @@ use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, SOCKADDR_INET};
 
 use super::socket_address;
 
+/// The default gateway of the physical line (excluding our tunnel adapter).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineGateway {
+    pub luid: u64,
+    pub next_hop: IpAddr,
+}
+
+/// Find the active physical default gateway for `AF_INET` or `AF_INET6`, excluding `ours`.
+pub fn default_gateway(ours: u64, family: u16) -> Option<LineGateway> {
+    let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+    if unsafe { GetIpForwardTable2(family, &mut table) } != NO_ERROR || table.is_null() {
+        return None;
+    }
+    let rows = unsafe {
+        std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize)
+    };
+
+    let mut interfaces: HashMap<u64, Option<u32>> = HashMap::new();
+    let mut best: Option<(u32, LineGateway)> = None;
+    for row in rows {
+        let luid = unsafe { row.InterfaceLuid.Value };
+        if luid == ours || row.DestinationPrefix.PrefixLength != 0 {
+            continue;
+        }
+        let Some(next_hop) = address_of(&row.NextHop) else {
+            continue;
+        };
+        if next_hop.is_unspecified() {
+            continue;
+        }
+        let Some(if_metric) = *interfaces
+            .entry(luid)
+            .or_insert_with(|| interface_metric(family, luid))
+        else {
+            continue;
+        };
+        let total = row.Metric.saturating_add(if_metric);
+        if best.is_none_or(|(best_metric, _)| total < best_metric) {
+            best = Some((total, LineGateway { luid, next_hop }));
+        }
+    }
+    unsafe { FreeMibTable(table.cast()) };
+    best.map(|(_, gw)| gw)
+}
+
 /// The local address that reaches `destination` without the adapter `ours`, or `None` when no other
 /// interface has a route to it.
 ///
@@ -132,7 +177,7 @@ fn interface_metric(family: u16, luid: u64) -> Option<u32> {
     let mut row: MIB_IPINTERFACE_ROW = unsafe { std::mem::zeroed() };
     row.Family = family;
     row.InterfaceLuid = NET_LUID_LH { Value: luid };
-    if unsafe { GetIpInterfaceEntry(&mut row) } != NO_ERROR || !row.Connected {
+    if unsafe { GetIpInterfaceEntry(&mut row) } != NO_ERROR || row.Connected == 0 {
         return None;
     }
     Some(row.Metric)

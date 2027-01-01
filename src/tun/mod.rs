@@ -11,11 +11,11 @@
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_NO_MORE_ITEMS, ERROR_NOT_FOUND,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_BUFFER_OVERFLOW, ERROR_NO_MORE_ITEMS, ERROR_NOT_FOUND,
     ERROR_OBJECT_ALREADY_EXISTS, GetLastError, HANDLE, NO_ERROR, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
@@ -447,6 +447,150 @@ impl Routes {
     }
 }
 
+/// Direct bypass routes installed on the physical interface (outside Wintun).
+///
+/// Every installed route is removed in `Drop` so no stale host/CIDR routes leak after exit.
+#[derive(Debug, Default)]
+pub struct DirectRoutes {
+    gateway_v4: Option<outside::LineGateway>,
+    gateway_v6: Option<outside::LineGateway>,
+    installed_v4: BTreeSet<Prefix>,
+    installed_v6: BTreeSet<Prefix>,
+}
+
+impl DirectRoutes {
+    fn row(gw: outside::LineGateway, destination: IpAddr, prefix: u8) -> MIB_IPFORWARD_ROW2 {
+        let mut row: MIB_IPFORWARD_ROW2 = unsafe { std::mem::zeroed() };
+        unsafe { InitializeIpForwardEntry(&mut row) };
+        row.InterfaceLuid = NET_LUID_LH { Value: gw.luid };
+        row.DestinationPrefix.Prefix = socket_address(destination);
+        row.DestinationPrefix.PrefixLength = prefix;
+        row.NextHop = socket_address(gw.next_hop);
+        row.Metric = 0;
+        row
+    }
+
+    fn add_os(gw: outside::LineGateway, destination: IpAddr, prefix: u8) -> Result<(), TunError> {
+        let row = Self::row(gw, destination, prefix);
+        let status = unsafe { CreateIpForwardEntry2(&row) };
+        if status != NO_ERROR && status != ERROR_OBJECT_ALREADY_EXISTS {
+            return Err(TunError::Route(destination, prefix, status));
+        }
+        Ok(())
+    }
+
+    fn remove_os(
+        gw: outside::LineGateway,
+        destination: IpAddr,
+        prefix: u8,
+    ) -> Result<(), TunError> {
+        let row = Self::row(gw, destination, prefix);
+        let status = unsafe { DeleteIpForwardEntry2(&row) };
+        if status != NO_ERROR && status != ERROR_NOT_FOUND {
+            return Err(TunError::RouteRemoval(destination, prefix, status));
+        }
+        Ok(())
+    }
+
+    fn apply_family(
+        current_gw: &mut Option<outside::LineGateway>,
+        installed: &mut BTreeSet<Prefix>,
+        next_gw: Option<outside::LineGateway>,
+        wanted: &BTreeSet<Prefix>,
+        change: &mut Change,
+    ) {
+        if *current_gw != next_gw {
+            if let Some(old_gw) = *current_gw {
+                for &(dst, len) in installed.iter() {
+                    let _ = Self::remove_os(old_gw, dst, len);
+                    change.removed.push((dst, len));
+                }
+            }
+            installed.clear();
+            *current_gw = next_gw;
+        }
+        let Some(gw) = *current_gw else {
+            return;
+        };
+
+        let going: Vec<Prefix> = installed.difference(wanted).copied().collect();
+        for (dst, len) in going {
+            if Self::remove_os(gw, dst, len).is_ok() {
+                installed.remove(&(dst, len));
+                change.removed.push((dst, len));
+            }
+        }
+        let coming: Vec<Prefix> = wanted.difference(installed).copied().collect();
+        for (dst, len) in coming {
+            if Self::add_os(gw, dst, len).is_ok() {
+                installed.insert((dst, len));
+                change.added.push((dst, len));
+            }
+        }
+    }
+
+    /// Reconcile physical-interface bypass routes for IPv4 and IPv6.
+    pub fn apply(
+        &mut self,
+        gateway_v4: Option<outside::LineGateway>,
+        gateway_v6: Option<outside::LineGateway>,
+        wanted: &BTreeSet<Prefix>,
+    ) -> Change {
+        let mut change = Change::default();
+        let wanted_v4: BTreeSet<Prefix> = wanted
+            .iter()
+            .copied()
+            .filter(|(ip, _)| ip.is_ipv4())
+            .collect();
+        let wanted_v6: BTreeSet<Prefix> = wanted
+            .iter()
+            .copied()
+            .filter(|(ip, _)| ip.is_ipv6())
+            .collect();
+        Self::apply_family(
+            &mut self.gateway_v4,
+            &mut self.installed_v4,
+            gateway_v4,
+            &wanted_v4,
+            &mut change,
+        );
+        Self::apply_family(
+            &mut self.gateway_v6,
+            &mut self.installed_v6,
+            gateway_v6,
+            &wanted_v6,
+            &mut change,
+        );
+        change
+    }
+
+    /// Remove every installed physical-interface bypass route immediately.
+    pub fn clear(&mut self) {
+        if let Some(gw) = self.gateway_v4.take() {
+            for &(dst, len) in &self.installed_v4 {
+                let _ = Self::remove_os(gw, dst, len);
+            }
+        }
+        self.installed_v4.clear();
+        if let Some(gw) = self.gateway_v6.take() {
+            for &(dst, len) in &self.installed_v6 {
+                let _ = Self::remove_os(gw, dst, len);
+            }
+        }
+        self.installed_v6.clear();
+    }
+
+    pub fn installed_count(&self) -> usize {
+        self.installed_v4.len() + self.installed_v6.len()
+    }
+}
+
+impl Drop for DirectRoutes {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
 /// Which address family a call applies to. IP Helper takes a family on rows that would otherwise
 /// be ambiguous, and the two constants are easy to pass the wrong way round as bare numbers.
 #[derive(Debug, Clone, Copy)]
@@ -497,7 +641,11 @@ impl Session {
             Reader {
                 session: Arc::clone(&shared),
             },
-            Writer { session: shared },
+            Writer {
+                session: shared,
+                dropped: AtomicU64::new(0),
+                send_lock: std::sync::Mutex::new(()),
+            },
         )
     }
 }
@@ -574,6 +722,12 @@ impl Reader {
 /// The sending half: packets from the tunnel, handed to Windows.
 pub struct Writer {
     session: Arc<Session>,
+    dropped: AtomicU64,
+    send_lock: std::sync::Mutex<()>,
+}
+
+fn is_ring_overflow(err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(ERROR_BUFFER_OVERFLOW as i32)
 }
 
 impl Writer {
@@ -588,7 +742,16 @@ impl Writer {
     /// Only once the reader has been seen to leave: ending a session while a thread is inside it
     /// is what Wintun forbids, and what it does instead of refusing is take the process down.
     pub fn close(&self) {
+        let _guard = self
+            .send_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.session.close();
+    }
+
+    /// Incoming packets dropped because the adapter send ring was temporarily full.
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
     }
 
     /// Write one packet to the adapter.
@@ -596,14 +759,29 @@ impl Writer {
     /// The buffer comes from the driver's ring and is filled in place, so the packet is copied
     /// once rather than twice.
     pub fn send(&self, packet: &[u8]) -> Result<(), TunError> {
+        let _guard = self
+            .send_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.session.ended.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let slot = unsafe {
             (self.session.wintun.allocate_send_packet)(self.session.handle, packet.len() as u32)
         };
         if slot.is_null() {
-            return Err(TunError::Send(
-                packet.len(),
-                std::io::Error::last_os_error(),
-            ));
+            let err = std::io::Error::last_os_error();
+            if is_ring_overflow(&err) {
+                let count = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+                if count == 1 || count.is_multiple_of(1000) {
+                    warn!(
+                        "tun",
+                        "adapter send ring full; dropped {count} incoming packet(s) so far"
+                    );
+                }
+                return Ok(());
+            }
+            return Err(TunError::Send(packet.len(), err));
         }
         unsafe {
             std::ptr::copy_nonoverlapping(packet.as_ptr(), slot, packet.len());
@@ -843,5 +1021,13 @@ mod tests {
         );
         assert!(parse_prefix("1.1.1.1/33").is_err());
         assert!(parse_prefix("nonsense").is_err());
+    }
+
+    #[test]
+    fn ring_overflow_error_is_detected_by_os_code() {
+        let overflow = std::io::Error::from_raw_os_error(ERROR_BUFFER_OVERFLOW as i32);
+        let denied = std::io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32);
+        assert!(is_ring_overflow(&overflow));
+        assert!(!is_ring_overflow(&denied));
     }
 }

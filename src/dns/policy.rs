@@ -118,6 +118,10 @@ pub struct Rule {
     /// application is exactly the case where the answers differ.
     #[serde(default)]
     pub route: bool,
+    /// When true, this rule comes from authoritative server routing and cannot be overridden by
+    /// dynamically excluded programs (e.g. auto-detected BitTorrent processes).
+    #[serde(default)]
+    pub priority: bool,
 }
 
 /// The policy as it arrives over the control interface.
@@ -134,6 +138,8 @@ pub struct PolicyInput {
 pub struct Decision<'a> {
     pub resolver: &'a Resolver,
     pub route: bool,
+    pub priority: bool,
+    pub has_programs: bool,
     /// Which rule decided, so a log line can say why rather than only what.
     pub rule: usize,
 }
@@ -256,6 +262,8 @@ impl Policy {
                 .get(&rule.resolver)
                 .expect("build refused a rule naming an undeclared resolver"),
             route: rule.route,
+            priority: rule.priority,
+            has_programs: !rule.programs.is_empty(),
             rule: index,
         })
     }

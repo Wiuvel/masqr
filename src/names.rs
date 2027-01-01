@@ -102,6 +102,8 @@ static WATCHDOG_SPAWNED: AtomicBool = AtomicBool::new(false);
 const CONTROL_PIPE_PATH: &str = r"\\.\pipe\masqr";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DETACHED_PROCESS: u32 = 0x0000_0008;
+const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+const WATCHDOG_GRACE: Duration = Duration::from_millis(250);
 const ERROR_PIPE_BUSY: i32 = 231;
 
 /// Spawn an elevated background watchdog bound to this process's PID so if `masqr.exe` crashes or
@@ -118,13 +120,17 @@ pub fn spawn_watchdog() {
         return;
     };
     let pid = std::process::id().to_string();
-    if Command::new(exe)
-        .args(["watchdog", "--pid", &pid])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
-        .spawn()
+    let spawn_with_flags = |flags| {
+        Command::new(&exe)
+            .args(["watchdog", "--pid", &pid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(flags)
+            .spawn()
+    };
+    if spawn_with_flags(CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB)
+        .or_else(|_| spawn_with_flags(CREATE_NO_WINDOW | DETACHED_PROCESS))
         .is_err()
     {
         WATCHDOG_SPAWNED.store(false, Ordering::SeqCst);
@@ -143,6 +149,7 @@ pub fn watch_parent(pid: u32) -> usize {
     }
 
     // Brief grace in case a replacement core is taking over the pipe.
+    std::thread::sleep(WATCHDOG_GRACE);
     let another_core_alive = match std::fs::OpenOptions::new()
         .read(true)
         .write(true)

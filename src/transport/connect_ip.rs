@@ -233,6 +233,18 @@ pub async fn connect_h3(identity: &Identity) -> Result<(Tunnel, Stages), Connect
 /// active fronted SNI is filtered on the path.
 async fn connect_quic_with_fallback(identity: &Identity) -> Result<(Tunnel, Stages), ConnectError> {
     let first = quic::connect(identity).await;
+    if let Err(ConnectError::QuicUnavailable(ref why)) = first
+        && !identity.endpoint_v6.trim().is_empty()
+    {
+        info!(
+            "tunnel",
+            "IPv4 QUIC unavailable ({why}); trying IPv6 endpoint {}",
+            identity.endpoint_v6
+        );
+        if let Ok(opened) = quic::connect_v6(identity).await {
+            return Ok(opened);
+        }
+    }
     if super::handshake::selected() != super::handshake::Handshake::Fronted
         || !super::handshake::fronted_fallback()
     {
@@ -417,6 +429,14 @@ impl TunnelHealth {
         match self {
             TunnelHealth::H2(_) => Ok(false),
             TunnelHealth::H3(health) => health.rebind().map(|()| true),
+        }
+    }
+
+    /// Returns `true` when the active path still fits a full adapter packet. Always `true` on HTTP/2.
+    pub fn path_fits_packet(&self) -> bool {
+        match self {
+            TunnelHealth::H2(_) => true,
+            TunnelHealth::H3(health) => health.path_fits_packet(),
         }
     }
 
